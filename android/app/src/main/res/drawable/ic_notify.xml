@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 通知栏小图标：机身实心，气泡和旋钮挖空 -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp" android:height="24dp" android:viewportWidth="68" android:viewportHeight="68">
+    <group android:translateX="-20" android:translateY="-19">
+        <path android:pathData="M68,40L80,24" android:strokeColor="#FFFFFFFF" android:strokeWidth="3" android:strokeLineCap="round" />
+        <path android:fillColor="#FFFFFFFF" android:pathData="M76.5,24a3.5,3.5 0 1,0 7,0a3.5,3.5 0 1,0 -7,0z M28,79h8v4a2,2 0 0 1 -2,2h-4a2,2 0 0 1 -2,-2z M72,79h8v4a2,2 0 0 1 -2,2h-4a2,2 0 0 1 -2,-2z" />
+        <path android:fillColor="#FFFFFFFF" android:fillType="evenOdd" android:pathData="M35,38H73A11,11 0 0 1 84,49V69A11,11 0 0 1 73,80H35A11,11 0 0 1 24,69V49A11,11 0 0 1 35,38Z M36,47h22a7,7 0 0 1 7,7v8a7,7 0 0 1 -7,7H46l-6,5v-5h-4a7,7 0 0 1 -7,-7v-8a7,7 0 0 1 7,-7z M69,52a5,5 0 1,0 10,0a5,5 0 1,0 -10,0z" />
+        <path android:fillColor="#FFFFFFFF" android:pathData="M37.4,58a2.6,2.6 0 1,0 5.2,0a2.6,2.6 0 1,0 -5.2,0z M44.4,58a2.6,2.6 0 1,0 5.2,0a2.6,2.6 0 1,0 -5.2,0z M51.4,58a2.6,2.6 0 1,0 5.2,0a2.6,2.6 0 1,0 -5.2,0z" />
+    </group>
+</vector>

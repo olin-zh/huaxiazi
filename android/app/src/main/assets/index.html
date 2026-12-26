@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+<title>话匣子</title>
+<link rel="stylesheet" href="style.css">
+<script src="theme.js"></script>
+<script src="i18n.js"></script>
+</head>
+<body>
+<div id="app" data-tab="chat">
+  <!-- 列表：竖屏时整屏，横屏时是左栏 -->
+  <aside id="side">
+    <header class="side-head">
+      <h1 class="page-title" id="pageTitle">对话</h1>
+      <button class="ghost icon-btn" id="btnNew" aria-label="新对话"><i data-icon="plus"></i></button>
+    </header>
+    <div class="side-body">
+      <div id="chatList" class="list" data-for="chat"></div>
+      <div id="roleList" class="list" data-for="role"></div>
+      <div id="settings" class="list set-list" data-for="set"></div>
+    </div>
+  </aside>
+
+  <!-- 对话 -->
+  <main id="main">
+    <header id="bar">
+      <div class="title"><span id="chatTitle">新对话</span><span id="roleTag" class="role" hidden></span></div>
+      <button class="pill" id="status" aria-label="模型状态">连接中</button>
+      <button class="ghost think" id="btnThink" aria-label="思考模式"></button>
+      <button class="ghost icon-btn" id="btnMenu" aria-label="更多"><i data-icon="dots"></i></button>
+    </header>
+    <div id="msgs" class="chat-list"></div>
+    <div id="composer" class="composer">
+      <div id="thumbs" class="img-tray" hidden></div>
+      <div id="hint" class="voice-hint" aria-live="polite" hidden></div>
+      <div id="quote" class="quote-bar" hidden><i data-icon="reply"></i><span id="quoteText" class="qb-text"></span><button class="ghost qb-x" id="quoteX" aria-label="不引用了"><i data-icon="x"></i></button></div>
+      <div class="cbar">
+        <button class="attach" id="btnImg" aria-label="加图片"><i data-icon="plus"></i></button>
+        <button class="attach web" id="btnWeb" aria-label="联网查资料"></button>
+        <textarea id="input" rows="1" placeholder="打字，或按住说话"></textarea>
+        <button class="ghost callb" id="btnCall" aria-label="语音通话"><i data-icon="phone"></i></button>
+        <button class="round stop" id="btnStop" aria-label="停止" hidden><i data-icon="square"></i></button>
+        <button class="round send primary" id="btnSend" aria-label="发送"></button>
+      </div>
+      <input type="file" id="file" accept="image/*" multiple hidden>
+    </div>
+  </main>
+
+  <!-- 底栏：竖屏在屏幕底部，横屏在左栏底部；键盘弹出时挪到输入框上面 -->
+  <nav id="tabbar" aria-label="切换">
+    <button data-tab="chat" aria-label="对话"><i data-icon="chat"></i></button>
+    <button data-tab="role" aria-label="角色"><i data-icon="bot"></i></button>
+    <button data-tab="set" aria-label="设置"><i data-icon="settings"></i></button>
+  </nav>
+</div>
+
+<!-- 语音通话：盖住整个屏幕 -->
+<section id="call" class="call" data-st="off" role="dialog" aria-label="语音通话" hidden>
+  <div id="callName" class="call-name"></div>
+  <div id="callState" class="call-status" role="status"></div>
+  <button id="orb" class="call-wave"></button>
+  <div id="callLines" class="call-lines"></div>
+  <div id="callLang" class="seg" translate="no" role="group" aria-label="通话语言"><span class="seg-pill" aria-hidden="true"></span><button data-lang="zh">中文</button><button data-lang="ja">日本語</button></div>
+  <div class="call-bar"><button id="btnCallWeb" class="call-btn" aria-label="联网查资料"><i data-icon="globe"></i></button><button id="btnMute" class="call-btn" aria-label="静音"></button><button id="btnHang" class="call-btn end" aria-label="挂断"><i data-icon="phoneOff"></i></button></div>
+</section>
+
+<div id="toast" hidden></div>
+<script src="ui.js"></script>
+<script src="viewer.js"></script>
+<script src="web.js"></script>
+<script src="app.js"></script>
+<script src="wave.js"></script>
+<script src="call.js"></script>
+</body>
+</html>

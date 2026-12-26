@@ -1,0 +1,73 @@
+{
+ "url": "https://github.com/olin-zh/huaxiazi/releases/download/voice-1/huaxiazi-voice-1.zip",
+ "bytes": 143627391,
+ "sha256": "02e0d73429b4e313e5dbf766031278fd68feb2cd19e5cabd95f6a988b43e5b56",
+ "files": {
+  "data/base/acronyms.txt": 249,
+  "data/english/acronyms.txt": 447,
+  "data/zh_g2p.bin": 14364384,
+  "japanese/COPYING": 5865,
+  "japanese/char.bin": 262496,
+  "japanese/left-id.def": 77672,
+  "japanese/matrix.bin": 3792262,
+  "japanese/pos-id.def": 1923,
+  "japanese/rewrite.def": 7457,
+  "japanese/right-id.def": 77672,
+  "japanese/sys.dic": 103073776,
+  "japanese/unk.dic": 5690,
+  "neutts-backbone-q8_0.gguf": 54083840,
+  "neutts-decoder-q8_0.gguf": 24452704,
+  "neutts-voice-encoder-q8_0.gguf": 49207712,
+  "voices/hao.mtv": 98748,
+  "voices/haruka.mtv": 96592,
+  "voices/jiejie-ja.mtv": 78056,
+  "voices/jiejie-zh.mtv": 139652,
+  "voices/kenji.mtv": 86376,
+  "voices/mei.mtv": 92596,
+  "voices/wei.mtv": 88508
+ },
+ "voices": [
+  {
+   "id": "jiejie-zh",
+   "lang": "zh",
+   "name": "姐姐",
+   "text": "真的吗？你好厉害呀！"
+  },
+  {
+   "id": "jiejie-ja",
+   "lang": "ja",
+   "name": "姐姐",
+   "text": "えっ、ほんとに？すごいじゃない！"
+  },
+  {
+   "id": "mei",
+   "lang": "zh",
+   "name": "Mei（女）",
+   "text": "薄墙不可能长时间抵抗得住一次坚决的"
+  },
+  {
+   "id": "wei",
+   "lang": "zh",
+   "name": "Wei（男）",
+   "text": "原子如此微小,以至于这句话末尾的句号处可以"
+  },
+  {
+   "id": "hao",
+   "lang": "zh",
+   "name": "Hao（男）",
+   "text": "土耳其三面环海：西面是爱琴海，北面是黑海"
+  },
+  {
+   "id": "haruka",
+   "lang": "ja",
+   "name": "Haruka（女）",
+   "text": "この共鳴では、磁場と電波の作用で"
+  },
+  {
+   "id": "kenji",
+   "lang": "ja",
+   "name": "Kenji（男）",
+   "text": "昆虫という呼称を正式な意味で使用しています。"
+  }
+ ]
+}

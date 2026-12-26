@@ -1,0 +1,22 @@
+# 不进仓库：上游源码、模型、语音包、编译产物、签名、录音
+/mobiinfer/src/
+/mobiinfer/apk/
+/neutts/src/
+/neutts/models/
+/neutts/out/
+/neutts/mine/
+/asr/src/
+build/
+build-*/
+*.log
+.gradle/
+.kotlin/
+.cxx/
+local.properties
+*.apk
+*.aar
+*.gguf
+*.zip
+*.jks
+*.keystore
+.DS_Store

@@ -1,0 +1,1785 @@
+diff --git a/common/chat.cpp b/common/chat.cpp
+index a315a5260e18..a43facd5efeb 100644
+--- a/common/chat.cpp
++++ b/common/chat.cpp
+@@ -895,6 +895,11 @@ static bool is_qwen3_asr_template(const std::string & src) {
+     return src.find("<asr_text>") != std::string::npos;
+ }
+ 
++// Cohere Transcribe 2: the decoder prompt, the system turn selects the transcript mode and the language
++static bool is_cohere_asr_template(const std::string & src) {
++    return src.find("<|startofcontext|><|startoftranscript|>") != std::string::npos;
++}
++
+ // LFM3-Audio: language code -> name
+ static std::string lfm3_language_name(const std::string & language) {
+     static const std::map<std::string, std::string> names = {
+@@ -948,6 +953,12 @@ common_chat_prompt_preset common_chat_get_asr_prompt(const common_chat_templates
+             asr_preset.user         = "";
+             asr_preset.has_context  = true;
+             asr_preset.has_language = true;
++        } else if (is_cohere_asr_template(src)) {
++            // no language = auto detect, the model takes no context
++            asr_preset.system       = "<|verbatim|><|" + (language.empty() ? std::string("unklang") : string_lower(language)) + "|>";
++            asr_preset.user         = "";
++            asr_preset.has_context  = true;
++            asr_preset.has_language = true;
+         }
+     }
+ 
+diff --git a/common/common.cpp b/common/common.cpp
+index 9ea6b51ee99d..5d1b070d4460 100644
+--- a/common/common.cpp
++++ b/common/common.cpp
+@@ -1233,6 +1233,8 @@ common_gguf_info common_get_gguf_info(const std::string & fname) {
+     // same key as llama_model_chat_template(model, nullptr)
+     info.has_chat_tmpl = gguf_find_key(gguf_ctx.get(), "tokenizer.chat_template") >= 0;
+ 
++    info.is_enc_dec = gguf_find_key(gguf_ctx.get(), (arch + ".decoder_start_token_id").c_str()) >= 0;
++
+     return info;
+ }
+ 
+diff --git a/common/common.h b/common/common.h
+index 7e2741c91cd8..d923391f7443 100644
+--- a/common/common.h
++++ b/common/common.h
+@@ -1016,6 +1016,7 @@ struct common_gguf_info {
+     common_decision_type decision_type = COMMON_DECISION_TYPE_UNKNOWN; // UNKNOWN if the file is missing, unreadable, or invalid
+     uint32_t             n_ctx_train   = 0;                            // 0 if unknown
+     bool                 has_chat_tmpl = false;                        // has the default tokenizer.chat_template
++    bool                 is_enc_dec    = false;                        // encoder-decoder model, it has a decoder start token
+ };
+ 
+ common_gguf_info common_get_gguf_info(const std::string & fname);
+diff --git a/conversion/__init__.py b/conversion/__init__.py
+index 879efb2ffdfd..db4c5a3c519e 100644
+--- a/conversion/__init__.py
++++ b/conversion/__init__.py
+@@ -57,6 +57,7 @@
+     "Cohere2MoeForCausalLM": "command_r",
+     "Cohere2ForCausalLM": "command_r",
+     "CohereForCausalLM": "command_r",
++    "CohereAsrV2ForConditionalGeneration": "cohere_asr",
+     "DbrxForCausalLM": "dbrx",
+     "DeciLMForCausalLM": "deci",
+     "PplxDeciderModel": "pplx_decider",
+@@ -370,6 +371,7 @@
+     "ClefOmniModel": "clef",
+     "CogVLMForCausalLM": "cogvlm",
+     "Cohere2VisionForConditionalGeneration": "command_r",
++    "CohereAsrV2ForConditionalGeneration": "cohere_asr",
+     "PplxDeciderModel": "pplx_decider",
+     "VllmD3Model": "vllm_d3",
+     "DeepseekOCR2ForCausalLM": "deepseek",
+diff --git a/conversion/cohere_asr.py b/conversion/cohere_asr.py
+new file mode 100644
+index 000000000000..332eb5526438
+--- /dev/null
++++ b/conversion/cohere_asr.py
+@@ -0,0 +1,175 @@
++from __future__ import annotations
++
++import json
++
++from pathlib import Path
++from typing import Any, Callable, Iterable, TYPE_CHECKING
++
++import numpy as np
++import torch
++
++if TYPE_CHECKING:
++    from torch import Tensor
++
++from .base import MmprojModel, ModelBase, TextModel, gguf
++
++
++# the user turn holds the media marker, the system turn selects the task, e.g. <|clean|><|fr|>
++_CHAT_TEMPLATE = (
++    "{%- set ns = namespace(task='<|verbatim|><|unklang|>') -%}"
++    "{%- for message in messages -%}"
++    "{%- if message['role'] == 'system' -%}{%- set ns.task = message['content'] -%}"
++    "{%- elif message['role'] == 'user' -%}{{- message['content'] -}}"
++    "{%- endif -%}"
++    "{%- endfor -%}"
++    "{{- '<|startofcontext|><|startoftranscript|><|pnc|>' ~ ns.task -}}"
++)
++
++
++def _is_cohere_asr_v2_checkpoint(dir_model: Path) -> bool:
++    if not (dir_model / "config.json").is_file():
++        return False
++    with open(dir_model / "config.json", encoding="utf-8") as f:
++        config = json.load(f)
++    return config.get("model_type") == "cohere_asr_v2"
++
++
++# the decoder is the text model, its width is the mmproj output width
++@ModelBase.register_hparams_loader(_is_cohere_asr_v2_checkpoint)
++def _load_cohere_asr_v2_hparams(dir_model: Path) -> dict[str, Any]:
++    with open(dir_model / "config.json", encoding="utf-8") as f:
++        config = json.load(f)
++    config["text_config"] = config["decoder_config"]
++    return config
++
++
++@ModelBase.register("CohereAsrV2ForConditionalGeneration")
++@ModelBase.example("CohereLabs/cohere-transcribe-2.0-nano", "CohereLabs/cohere-transcribe-2.0")
++class CohereAsrV2Model(TextModel):
++    model_arch = gguf.MODEL_ARCH.COHERE_ASR_V2
++
++    def set_vocab(self):
++        # sentencepiece-style BPE with byte fallback, the llama tokenizer merges by score
++        vocab = gguf.LlamaHfVocab(self.dir_model)
++        with open(self.dir_model / "tokenizer.json", encoding="utf-8") as f:
++            merges = json.load(f)["model"]["merges"]
++        rank: dict[str, int] = {}
++        for i, m in enumerate(merges):
++            a, b = m.split(" ", 1) if isinstance(m, str) else m
++            rank.setdefault(a + b, i)
++
++        tokens, scores, toktypes = [], [], []
++        for text, _, toktype in vocab.all_tokens():
++            tokens.append(text)
++            r = rank.get(text.decode("utf-8"))
++            scores.append(-float(r + 1) if r is not None else 0.0)
++            toktypes.append(toktype)
++        assert len(tokens) == vocab.vocab_size
++
++        self.gguf_writer.add_tokenizer_model("llama")
++        self.gguf_writer.add_tokenizer_pre("default")
++        self.gguf_writer.add_token_list(tokens)
++        self.gguf_writer.add_token_scores(scores)
++        self.gguf_writer.add_token_types(toktypes)
++        self.gguf_writer.add_add_space_prefix(True)
++        # the prompt is built from special tokens, no bos
++        self.gguf_writer.add_add_bos_token(False)
++        self.gguf_writer.add_add_eos_token(False)
++        special_vocab = gguf.SpecialVocab(self.dir_model, n_vocab=len(tokens))
++        # the reference template reads language and transcript_mode from fields of a content block, which llama.cpp does not pass
++        special_vocab.chat_template = _CHAT_TEMPLATE
++        special_vocab.add_to_gguf(self.gguf_writer)
++
++    def set_gguf_parameters(self):
++        super().set_gguf_parameters()
++        assert self.hparams["tie_word_embeddings"] and not self.hparams["attention_bias"] and not self.hparams["mlp_bias"]
++        self.gguf_writer.add_decoder_start_token_id(self.hparams["decoder_start_token_id"])
++
++    @classmethod
++    def filter_tensors(cls, item: tuple[str, Callable[[], Tensor]]) -> tuple[str, Callable[[], Tensor]] | None:
++        name, _ = item
++        # the bridge to the encoder width belongs to the mmproj
++        if not name.startswith("transf_decoder._decoder.") or name == "transf_decoder._decoder.encoder_bridge.weight":
++            return None
++        return super().filter_tensors(item)
++
++
++@ModelBase.register("CohereAsrV2ForConditionalGeneration")
++@ModelBase.example("CohereLabs/cohere-transcribe-2.0-nano", "CohereLabs/cohere-transcribe-2.0")
++class CohereAsrV2AudioModel(MmprojModel):
++    has_vision_encoder = False
++    has_audio_encoder = True
++
++    def __init__(self, *args, **kwargs):
++        super().__init__(*args, **kwargs)
++        self._batch_norm_tensors: dict[int, dict[str, Tensor]] = {}
++
++    def get_audio_config(self) -> dict[str, Any] | None:
++        return self.global_config["encoder_config"]
++
++    def set_gguf_parameters(self):
++        super().set_gguf_parameters()
++        enc = self.hparams_audio
++        assert enc is not None
++        assert enc["subsampling_factor"] == 8 and enc["subsampling_conv_kernel_size"] == 3 and enc["subsampling_conv_stride"] == 2
++        assert enc["hidden_act"] == "silu" and enc["subsampling_act"] == "silu" and enc["qk_norm"]
++        assert enc["rope_parameters"]["rope_type"] == "default" and enc["rope_parameters"]["rope_theta"] == 10000.0
++        assert enc["feed_forward_residual_scale"] == 0.5
++
++        self.gguf_writer.add_clip_projector_type(gguf.VisionProjectorType.COHERE_ASR_V2)
++        self.gguf_writer.add_audio_num_mel_bins(enc["num_mel_bins"])
++        self.gguf_writer.add_audio_attention_layernorm_eps(enc["rms_norm_eps"])
++        self.gguf_writer.add_audio_subsampling_factor(enc["subsampling_factor"])
++        self.gguf_writer.add_audio_conv_kernel_size(enc["conv_kernel_size"])
++
++    def generate_extra_tensors(self) -> Iterable[tuple[str, Tensor]]:
++        # the checkpoint stores fb and window in bf16, the reference recomputes them in f32
++        from transformers.audio_utils import mel_filter_bank
++        fe = self.preprocessor_config["feature_extractor"]
++        sr, n_fft = fe["sampling_rate"], fe["n_fft"]
++        fb = mel_filter_bank(num_frequency_bins=n_fft // 2 + 1, num_mel_filters=fe["feature_size"], min_frequency=0.0,
++                             max_frequency=sr / 2, sampling_rate=sr, norm="slaney", mel_scale="slaney").astype(np.float32)
++        yield self.format_tensor_name(gguf.MODEL_TENSOR.A_ENC_MEL_FILTERS, suffix=""), torch.from_numpy(np.ascontiguousarray(fb.T))
++        yield self.format_tensor_name(gguf.MODEL_TENSOR.A_ENC_WINDOW, suffix=""), torch.hann_window(fe["win_length"], periodic=False)
++
++    def tensor_force_quant(self, name, new_name, bid, n_dims):
++        if new_name.startswith(("a.conv1d.", "a.mel_filters", "a.window")) or ".conv_dw." in new_name or new_name.endswith(".bias"):
++            return gguf.GGMLQuantizationType.F32
++        return super().tensor_force_quant(name, new_name, bid, n_dims)
++
++    @classmethod
++    def filter_tensors(cls, item: tuple[str, Callable[[], Tensor]]) -> tuple[str, Callable[[], Tensor]] | None:
++        name, gen = item
++        # the decoder goes to the text model, aux_ctc is the word timestamp head (not supported)
++        if name == "transf_decoder._decoder.encoder_bridge.weight":
++            return name, gen
++        if not name.startswith("encoder.") or name.endswith(".num_batches_tracked"):
++            return None
++        return name, gen
++
++    def modify_tensors(self, data_torch: Tensor, name: str, bid: int | None) -> Iterable[tuple[str, Tensor]]:
++        # fold running_mean, running_var and eps into weight and bias
++        if ".conv.batch_norm." in name:
++            assert bid is not None
++            bn = self._batch_norm_tensors.setdefault(bid, {})
++            bn[name.rsplit(".", 1)[-1]] = data_torch
++            if len(bn) < 4:
++                return
++            a = bn["weight"] / torch.sqrt(bn["running_var"] + 1e-5)
++            b = bn["bias"] - bn["running_mean"] * a
++            del self._batch_norm_tensors[bid]
++            prefix = f"encoder.layers.{bid}.conv.batch_norm"
++            yield from super().modify_tensors(a, f"{prefix}.weight", bid)
++            yield from super().modify_tensors(b, f"{prefix}.bias", bid)
++            return
++
++        if name.startswith("encoder.pre_encode.conv.") and name.endswith(".bias"):
++            data_torch = data_torch.reshape(1, -1, 1, 1)
++        if ".conv.depthwise_conv.weight" in name:
++            assert data_torch.shape[1] == 1
++            data_torch = data_torch.squeeze(1)
++        if ".conv.pointwise_conv" in name and name.endswith(".weight"):
++            assert data_torch.shape[2] == 1
++            data_torch = data_torch.squeeze(2)
++
++        yield from super().modify_tensors(data_torch, name, bid)
+diff --git a/gguf-py/gguf/constants.py b/gguf-py/gguf/constants.py
+index 16ee0e640139..9fe575b49104 100644
+--- a/gguf-py/gguf/constants.py
++++ b/gguf-py/gguf/constants.py
+@@ -712,6 +712,7 @@ class MODEL_ARCH(IntEnum):
+     BITNET           = auto()
+     T5               = auto()
+     T5ENCODER        = auto()
++    COHERE_ASR_V2    = auto()
+     JAIS             = auto()
+     JAIS2            = auto()
+     NEMOTRON         = auto()
+@@ -1094,6 +1095,8 @@ class MODEL_TENSOR(IntEnum):
+     DEC_CROSS_ATTN_V     = auto()
+     DEC_CROSS_ATTN_OUT   = auto()
+     DEC_CROSS_ATTN_REL_B = auto()
++    DEC_CROSS_ATTN_Q_NORM = auto()
++    DEC_CROSS_ATTN_K_NORM = auto()
+     DEC_FFN_NORM         = auto()
+     DEC_FFN_GATE         = auto()
+     DEC_FFN_DOWN         = auto()
+@@ -1746,6 +1749,7 @@ class MODEL_TENSOR(IntEnum):
+     MODEL_ARCH.BITNET:           "bitnet",
+     MODEL_ARCH.T5:               "t5",
+     MODEL_ARCH.T5ENCODER:        "t5encoder",
++    MODEL_ARCH.COHERE_ASR_V2:    "cohere_asr_v2",
+     MODEL_ARCH.JAIS:             "jais",
+     MODEL_ARCH.JAIS2:            "jais2",
+     MODEL_ARCH.NEMOTRON:         "nemotron",
+@@ -2127,6 +2131,8 @@ class MODEL_TENSOR(IntEnum):
+     MODEL_TENSOR.DEC_CROSS_ATTN_V:          "dec.blk.{bid}.cross_attn_v",
+     MODEL_TENSOR.DEC_CROSS_ATTN_OUT:        "dec.blk.{bid}.cross_attn_o",
+     MODEL_TENSOR.DEC_CROSS_ATTN_REL_B:      "dec.blk.{bid}.cross_attn_rel_b",
++    MODEL_TENSOR.DEC_CROSS_ATTN_Q_NORM:     "dec.blk.{bid}.cross_attn_q_norm",
++    MODEL_TENSOR.DEC_CROSS_ATTN_K_NORM:     "dec.blk.{bid}.cross_attn_k_norm",
+     MODEL_TENSOR.DEC_FFN_NORM:              "dec.blk.{bid}.ffn_norm",
+     MODEL_TENSOR.DEC_FFN_GATE:              "dec.blk.{bid}.ffn_gate",
+     MODEL_TENSOR.DEC_FFN_DOWN:              "dec.blk.{bid}.ffn_down",
+@@ -5393,6 +5399,28 @@ class MODEL_TENSOR(IntEnum):
+         MODEL_TENSOR.ENC_FFN_UP,
+         MODEL_TENSOR.ENC_OUTPUT_NORM,
+     ],
++    MODEL_ARCH.COHERE_ASR_V2: [
++        MODEL_TENSOR.TOKEN_EMBD,
++        MODEL_TENSOR.OUTPUT_NORM,
++        MODEL_TENSOR.ATTN_NORM,
++        MODEL_TENSOR.ATTN_Q,
++        MODEL_TENSOR.ATTN_K,
++        MODEL_TENSOR.ATTN_V,
++        MODEL_TENSOR.ATTN_OUT,
++        MODEL_TENSOR.ATTN_Q_NORM,
++        MODEL_TENSOR.ATTN_K_NORM,
++        MODEL_TENSOR.DEC_CROSS_ATTN_NORM,
++        MODEL_TENSOR.DEC_CROSS_ATTN_Q,
++        MODEL_TENSOR.DEC_CROSS_ATTN_K,
++        MODEL_TENSOR.DEC_CROSS_ATTN_V,
++        MODEL_TENSOR.DEC_CROSS_ATTN_OUT,
++        MODEL_TENSOR.DEC_CROSS_ATTN_Q_NORM,
++        MODEL_TENSOR.DEC_CROSS_ATTN_K_NORM,
++        MODEL_TENSOR.FFN_NORM,
++        MODEL_TENSOR.FFN_GATE,
++        MODEL_TENSOR.FFN_DOWN,
++        MODEL_TENSOR.FFN_UP,
++    ],
+     MODEL_ARCH.JAIS: [
+         MODEL_TENSOR.TOKEN_EMBD,
+         MODEL_TENSOR.OUTPUT_NORM,
+@@ -7821,6 +7849,7 @@ class VisionProjectorType:
+     MINICPM_OCR_1_0 = "minicpm_ocr_1_0"
+     GRANITE_SPEECH = "granite_speech"  # audio
+     NEMOTRON_TRANSCRIBE = "nemotron_transcribe"  # audio
++    COHERE_ASR_V2  = "cohere_asr_v2"  # audio
+     MIMOVL         = "mimovl"
+     MAGEVL         = "magevl"
+     MIMO_AUDIO     = "mimo_audio"
+diff --git a/gguf-py/gguf/tensor_mapping.py b/gguf-py/gguf/tensor_mapping.py
+index 3fe84b7d1f33..4268952892cd 100644
+--- a/gguf-py/gguf/tensor_mapping.py
++++ b/gguf-py/gguf/tensor_mapping.py
+@@ -36,6 +36,7 @@ class TensorNameMap:
+             "embed_tokens",                              # qwen3-embedding
+             "model.embed",                               # talkie
+             "embedding",                                 # metis16
++            "transf_decoder._decoder.embedding.token_embedding", # cohere-asr-v2
+         ),
+ 
+         # Masked embeddings
+@@ -124,6 +125,7 @@ class TensorNameMap:
+             "final_norm",                              # modern-bert
+             "model.norm",                              # cogvlm
+             "model.embedding_norm",                    # lfm3
++            "transf_decoder._decoder.final_norm", # cohere-asr-v2
+         ),
+ 
+         MODEL_TENSOR.OUTPUT_RES_QUERY: (
+@@ -273,6 +275,7 @@ class TensorNameMap:
+             "head.layers.{bid}.norm1",  # laya
+             "model.layers.{bid}.attn_norm",                         # inkling2
+             "model.layers.{bid}.pre_attention_norm",                # domynedge
++            "transf_decoder._decoder.layers.{bid}.self_norm", # cohere-asr-v2
+         ),
+ 
+         # Attention norm 2
+@@ -333,6 +336,7 @@ class TensorNameMap:
+             "backbone.layers.{bid}.mixer.q_proj",                        # nemotron-h
+             "model.blocks.{bid}.attn.attn_query",                        # talkie
+             "model.layers.{bid}.attn.wq_du",                             # inkling2
++            "transf_decoder._decoder.layers.{bid}.self_attention.q_proj", # cohere-asr-v2
+         ),
+ 
+         # Attention key
+@@ -356,6 +360,7 @@ class TensorNameMap:
+             "backbone.layers.{bid}.mixer.k_proj",                      # nemotron-h
+             "model.blocks.{bid}.attn.attn_key",                        # talkie
+             "model.layers.{bid}.attn.wk_dv",                           # inkling2
++            "transf_decoder._decoder.layers.{bid}.self_attention.k_proj", # cohere-asr-v2
+         ),
+ 
+         # Attention value
+@@ -378,6 +383,7 @@ class TensorNameMap:
+             "backbone.layers.{bid}.mixer.v_proj",                        # nemotron-h
+             "model.blocks.{bid}.attn.attn_value",                        # talkie
+             "model.layers.{bid}.attn.wv_dv",                             # inkling2
++            "transf_decoder._decoder.layers.{bid}.self_attention.v_proj", # cohere-asr-v2
+         ),
+ 
+         # Attention output
+@@ -423,6 +429,7 @@ class TensorNameMap:
+             "head.layers.{bid}.self_attn.out_proj",  # laya
+             "layers.{bid}.mixer.out",                                       # metis16
+             "model.layers.{bid}.attn.wo_ud",                                # inkling2
++            "transf_decoder._decoder.layers.{bid}.self_attention.o_proj", # cohere-asr-v2
+         ),
+ 
+         # Attention output norm
+@@ -635,6 +642,7 @@ class TensorNameMap:
+             "layers.{bid}.mlp_norm",                                         # modern-bert
+             "head.layers.{bid}.norm2",  # laya
+             "model.layers.{bid}.mlp_norm",                                   # inkling2
++            "transf_decoder._decoder.layers.{bid}.ffn_norm", # cohere-asr-v2
+         ),
+ 
+         # Pre feed-forward norm
+@@ -773,6 +781,7 @@ class TensorNameMap:
+             "model.blocks.{bid}.mlp.mlp_linear",                      # talkie
+             "head.layers.{bid}.linear1",  # laya
+             "layers.{bid}.feed_forward.up",  # ergo
++            "transf_decoder._decoder.layers.{bid}.ffn.up_proj", # cohere-asr-v2
+         ),
+ 
+         MODEL_TENSOR.FFN_UP_EXP: (
+@@ -832,6 +841,7 @@ class TensorNameMap:
+             "model.layers.{bid}.mlp.language_mlp.gate_proj",  # cogvlm
+             "model.blocks.{bid}.mlp.mlp_gate",                # talkie
+             "model.layers.{bid}.feedforward.gate_proj",       # domynedge
++            "transf_decoder._decoder.layers.{bid}.ffn.gate_proj", # cohere-asr-v2
+         ),
+ 
+         MODEL_TENSOR.FFN_GATE_EXP: (
+@@ -1016,6 +1026,7 @@ class TensorNameMap:
+             "model.blocks.{bid}.mlp.mlp_resid",                       # talkie
+             "head.layers.{bid}.linear2",  # laya
+             "layers.{bid}.feed_forward.down",  # ergo
++            "transf_decoder._decoder.layers.{bid}.ffn.down_proj", # cohere-asr-v2
+         ),
+ 
+         MODEL_TENSOR.FFN_DOWN_EXP: (
+@@ -1069,6 +1080,7 @@ class TensorNameMap:
+             "model.layers.{bid}.attention.query_layernorm",                   # apertus
+             "model.blocks.{bid}.attn.head_gain.head_g",                       # talkie
+             "layers.{bid}.attention.q_norm",  # ergo
++            "transf_decoder._decoder.layers.{bid}.self_attention.q_norm", # cohere-asr-v2
+         ),
+ 
+         MODEL_TENSOR.ATTN_K_NORM: (
+@@ -1088,6 +1100,7 @@ class TensorNameMap:
+             "model.layers.{bid}.attention.key_layernorm",                     # apertus
+             "model.layers.{bid}.attention.k_norm",                            # domynedge
+             "layers.{bid}.attention.k_norm",  # ergo
++            "transf_decoder._decoder.layers.{bid}.self_attention.k_norm", # cohere-asr-v2
+         ),
+ 
+         MODEL_TENSOR.ROPE_FREQS: (
+@@ -1592,36 +1605,49 @@ class TensorNameMap:
+             "decoder.block.{bid}.layer.1.layer_norm", # t5
+             "joint_head.layers.{bid}.norm2",  # clef
+             "joint_head.evidence_layers.{bid}.query_norm",  # clef
++            "transf_decoder._decoder.layers.{bid}.cross_norm", # cohere-asr-v2
+         ),
+ 
+         MODEL_TENSOR.DEC_CROSS_ATTN_Q: (
+             "decoder.block.{bid}.layer.1.EncDecAttention.q", # t5
+             "joint_head.layers.{bid}.multihead_attn.q",  # clef
+             "joint_head.evidence_layers.{bid}.attention.q",  # clef
++            "transf_decoder._decoder.layers.{bid}.cross_attention.q_proj", # cohere-asr-v2
+         ),
+ 
+         MODEL_TENSOR.DEC_CROSS_ATTN_K: (
+             "decoder.block.{bid}.layer.1.EncDecAttention.k", # t5
+             "joint_head.layers.{bid}.multihead_attn.k",  # clef
+             "joint_head.evidence_layers.{bid}.attention.k",  # clef
++            "transf_decoder._decoder.layers.{bid}.cross_attention.k_proj", # cohere-asr-v2
+         ),
+ 
+         MODEL_TENSOR.DEC_CROSS_ATTN_V: (
+             "decoder.block.{bid}.layer.1.EncDecAttention.v", # t5
+             "joint_head.layers.{bid}.multihead_attn.v",  # clef
+             "joint_head.evidence_layers.{bid}.attention.v",  # clef
++            "transf_decoder._decoder.layers.{bid}.cross_attention.v_proj", # cohere-asr-v2
+         ),
+ 
+         MODEL_TENSOR.DEC_CROSS_ATTN_OUT: (
+             "decoder.block.{bid}.layer.1.EncDecAttention.o", # t5
+             "joint_head.layers.{bid}.multihead_attn.out_proj",  # clef
+             "joint_head.evidence_layers.{bid}.attention.out_proj",  # clef
++            "transf_decoder._decoder.layers.{bid}.cross_attention.o_proj", # cohere-asr-v2
+         ),
+ 
+         MODEL_TENSOR.DEC_CROSS_ATTN_REL_B: (
+             "decoder.block.{bid}.layer.1.EncDecAttention.relative_attention_bias", # t5
+         ),
+ 
++        MODEL_TENSOR.DEC_CROSS_ATTN_Q_NORM: (
++            "transf_decoder._decoder.layers.{bid}.cross_attention.q_norm", # cohere-asr-v2
++        ),
++
++        MODEL_TENSOR.DEC_CROSS_ATTN_K_NORM: (
++            "transf_decoder._decoder.layers.{bid}.cross_attention.k_norm", # cohere-asr-v2
++        ),
++
+         MODEL_TENSOR.DEC_FFN_NORM: (
+             "decoder.block.{bid}.layer.2.layer_norm", # t5
+             "joint_head.layers.{bid}.norm3",  # clef
+@@ -2855,6 +2881,7 @@ class TensorNameMap:
+             "sound_encoder.encoder.subsampling.layers.{bid}", # parakeet
+             "encoder.conv{bid}", # mimo-audio-tokenizer
+             "speaker_encoder.blocks.{bid}.conv", # qwen3tts speaker encoder (only bid=0, the stem TDNN)
++            "encoder.pre_encode.conv.{bid}", # cohere-asr-v2
+         ),
+ 
+         MODEL_TENSOR.A_ENC_CONV1D_NORM: (
+@@ -2890,6 +2917,7 @@ class TensorNameMap:
+             "perception.encoder.asr_encoder.final_norm", # nemotron-transcribe
+             "encoder.layer_norm", # mimo-audio-tokenizer
+             "encoder.lfm.lfm.embedding_norm", # lfm3a
++            "encoder.final_norm", # cohere-asr-v2
+         ),
+ 
+         MODEL_TENSOR.A_ENC_ATTN_Q: (
+@@ -2902,6 +2930,7 @@ class TensorNameMap:
+             "sound_encoder.encoder.layers.{bid}.self_attn.q_proj", # parakeet
+             "encoder.layers.{bid}.attn.to_q", # granite_speech
+             "encoder.layers.{bid}.self_attn.q_proj", # mimo-audio-tokenizer
++            "encoder.layers.{bid}.self_attn.linear_q", # cohere-asr-v2
+         ),
+ 
+         MODEL_TENSOR.A_ENC_ATTN_K: (
+@@ -2914,6 +2943,7 @@ class TensorNameMap:
+             "sound_encoder.encoder.layers.{bid}.self_attn.k_proj", # parakeet
+             "encoder.layers.{bid}.attn.to_k", # granite_speech (split from to_kv)
+             "encoder.layers.{bid}.self_attn.k_proj", # mimo-audio-tokenizer
++            "encoder.layers.{bid}.self_attn.linear_k", # cohere-asr-v2
+         ),
+ 
+         MODEL_TENSOR.A_ENC_ATTN_V: (
+@@ -2926,16 +2956,19 @@ class TensorNameMap:
+             "sound_encoder.encoder.layers.{bid}.self_attn.v_proj", # parakeet
+             "encoder.layers.{bid}.attn.to_v", # granite_speech (split from to_kv)
+             "encoder.layers.{bid}.self_attn.v_proj", # mimo-audio-tokenizer
++            "encoder.layers.{bid}.self_attn.linear_v", # cohere-asr-v2
+         ),
+ 
+         MODEL_TENSOR.A_ENC_ATTN_Q_NORM: (
+             "encoder.lfm.lfm.layers.{bid}.self_attn.q_layernorm", # lfm3a
+             "perception.encoder.asr_encoder.layers.{bid}.attn.q_norm", # nemotron-transcribe
++            "encoder.layers.{bid}.self_attn.q_norm", # cohere-asr-v2
+         ),
+ 
+         MODEL_TENSOR.A_ENC_ATTN_K_NORM: (
+             "encoder.lfm.lfm.layers.{bid}.self_attn.k_layernorm", # lfm3a
+             "perception.encoder.asr_encoder.layers.{bid}.attn.k_norm", # nemotron-transcribe
++            "encoder.layers.{bid}.self_attn.k_norm", # cohere-asr-v2
+         ),
+ 
+         MODEL_TENSOR.A_ENC_ATTN_K_REL: (
+@@ -2969,6 +3002,7 @@ class TensorNameMap:
+             "perception.encoder.asr_encoder.layers.{bid}.norm1", # nemotron-transcribe
+             "encoder.layers.{bid}.attn.pre_norm", # granite_speech
+             "encoder.layers.{bid}.self_attn_layer_norm", # mimo-audio-tokenizer
++            "encoder.layers.{bid}.norm_self_att", # cohere-asr-v2
+         ),
+ 
+         MODEL_TENSOR.A_ENC_OUTPUT: (
+@@ -2983,6 +3017,7 @@ class TensorNameMap:
+             "perception.encoder.asr_encoder.layers.{bid}.attn.out_proj", # nemotron-transcribe
+             "encoder.layers.{bid}.attn.to_out", # granite_speech
+             "encoder.layers.{bid}.self_attn.out_proj", # mimo-audio-tokenizer
++            "encoder.layers.{bid}.self_attn.linear_out", # cohere-asr-v2
+         ),
+ 
+         MODEL_TENSOR.A_ENC_OUTPUT_NORM: (
+@@ -3003,6 +3038,7 @@ class TensorNameMap:
+             "conformer.layers.{bid}.feed_forward1.pre_layer_norm", # gemma4
+             "sound_encoder.encoder.layers.{bid}.norm_feed_forward1", # parakeet
+             "encoder.layers.{bid}.ff1.pre_norm", # granite_speech
++            "encoder.layers.{bid}.norm_feed_forward1", # cohere-asr-v2
+         ),
+ 
+         MODEL_TENSOR.A_ENC_FFN_POST_NORM: (
+@@ -3026,12 +3062,14 @@ class TensorNameMap:
+             "perception.encoder.asr_encoder.layers.{bid}.ffn.net.0", # nemotron-transcribe
+             "encoder.layers.{bid}.ff1.up_proj", # granite_speech
+             "encoder.layers.{bid}.fc1", # mimo-audio-tokenizer
++            "encoder.layers.{bid}.feed_forward1.up_proj", # cohere-asr-v2
+         ),
+ 
+         MODEL_TENSOR.A_ENC_FFN_GATE: (
+             "audio_encoder.dots_encoder.speech_encoder.layers.{bid}.fc1_gate", # dots3note (split from fc1 in conversion code)
+             "encoder.lfm.lfm.layers.{bid}.feed_forward.w1", # lfm3a
+             "audio_tower.layers.{bid}.mlp.gate_proj", # voxtral realtime
++            "encoder.layers.{bid}.feed_forward1.gate_proj", # cohere-asr-v2
+         ),
+ 
+         MODEL_TENSOR.A_ENC_FFN_DOWN: (
+@@ -3046,6 +3084,7 @@ class TensorNameMap:
+             "perception.encoder.asr_encoder.layers.{bid}.ffn.net.3", # nemotron-transcribe
+             "encoder.layers.{bid}.ff1.down_proj", # granite_speech
+             "encoder.layers.{bid}.fc2", # mimo-audio-tokenizer
++            "encoder.layers.{bid}.feed_forward1.down_proj", # cohere-asr-v2
+         ),
+ 
+         MODEL_TENSOR.A_ENC_FFN_UP_1: (
+@@ -3054,6 +3093,11 @@ class TensorNameMap:
+             "conformer.layers.{bid}.feed_forward2.ffw_layer_1", # gemma4
+             "sound_encoder.encoder.layers.{bid}.feed_forward2.linear1", # parakeet
+             "encoder.layers.{bid}.ff2.up_proj", # granite_speech
++            "encoder.layers.{bid}.feed_forward2.up_proj", # cohere-asr-v2
++        ),
++
++        MODEL_TENSOR.A_ENC_FFN_GATE_1: (
++            "encoder.layers.{bid}.feed_forward2.gate_proj", # cohere-asr-v2
+         ),
+ 
+         MODEL_TENSOR.A_ENC_FFN_DOWN_1: (
+@@ -3062,6 +3106,7 @@ class TensorNameMap:
+             "conformer.layers.{bid}.feed_forward2.ffw_layer_2", # gemma4
+             "sound_encoder.encoder.layers.{bid}.feed_forward2.linear2", # parakeet
+             "encoder.layers.{bid}.ff2.down_proj", # granite_speech
++            "encoder.layers.{bid}.feed_forward2.down_proj", # cohere-asr-v2
+         ),
+ 
+         MODEL_TENSOR.A_ENC_FFN_NORM_1: (
+@@ -3070,6 +3115,7 @@ class TensorNameMap:
+             "conformer.layers.{bid}.feed_forward2.pre_layer_norm", # gemma4
+             "sound_encoder.encoder.layers.{bid}.norm_feed_forward2", # parakeet
+             "encoder.layers.{bid}.ff2.pre_norm", # granite_speech
++            "encoder.layers.{bid}.norm_feed_forward2", # cohere-asr-v2
+         ),
+ 
+         MODEL_TENSOR.A_ENC_DOWNSAMPLE_CONV: (
+@@ -3116,6 +3162,7 @@ class TensorNameMap:
+             "model.audio_tower.subsample_conv_projection.input_proj_linear", # gemma3n (note: it should be A_ENC_INP_PROJ, this is a mistake; it should be corrected in C++ code when it's supported)
+             "conformer.output_proj", # gemma4
+             "sound_encoder.encoder.subsampling.linear", # parakeet
++            "encoder.pre_encode.out", # cohere-asr-v2
+         ),
+ 
+         # note: some tensors below has "audio." pseudo-prefix, to prevent conflicts with vision tensors
+@@ -3137,6 +3184,7 @@ class TensorNameMap:
+             "model.audio_tower.output_proj", # gemma4
+             "speaker_encoder.fc", # qwen3tts speaker encoder: final speaker embedding projection
+             "perception.proj", # nemotron-transcribe
++            "transf_decoder._decoder.encoder_bridge", # cohere-asr-v2
+         ),
+ 
+         MODEL_TENSOR.A_MM_NORM_PRE: (
+@@ -3191,6 +3239,7 @@ class TensorNameMap:
+             "conformer.layers.{bid}.lconv1d.depthwise_conv1d", # gemma3n
+             "sound_encoder.encoder.layers.{bid}.conv.depthwise_conv", # parakeet
+             "encoder.layers.{bid}.conv.depth_conv.conv", # granite_speech
++            "encoder.layers.{bid}.conv.depthwise_conv", # cohere-asr-v2
+         ),
+ 
+         MODEL_TENSOR.A_ENC_CONV_NORM: (
+@@ -3215,6 +3264,7 @@ class TensorNameMap:
+             "sound_encoder.encoder.layers.{bid}.conv.pointwise_conv1", # parakeet
+             "encoder.layers.{bid}.conv.up_conv", # granite_speech
+             "speaker_encoder.blocks.{bid}.tdnn1.conv", # qwen3tts speaker encoder
++            "encoder.layers.{bid}.conv.pointwise_conv1", # cohere-asr-v2
+         ),
+ 
+         MODEL_TENSOR.A_ENC_CONV_PW2: (
+@@ -3224,6 +3274,7 @@ class TensorNameMap:
+             "sound_encoder.encoder.layers.{bid}.conv.pointwise_conv2", # parakeet
+             "encoder.layers.{bid}.conv.down_conv", # granite_speech
+             "speaker_encoder.blocks.{bid}.tdnn2.conv", # qwen3tts speaker encoder
++            "encoder.layers.{bid}.conv.pointwise_conv2", # cohere-asr-v2
+         ),
+ 
+         MODEL_TENSOR.A_ENC_SE_CONV1: (
+@@ -3247,6 +3298,7 @@ class TensorNameMap:
+             "conformer.layers.{bid}.lconv1d.conv_norm", # gemma3n
+             "sound_encoder.encoder.layers.{bid}.norm_conv", # parakeet
+             "encoder.layers.{bid}.conv.norm", # granite_speech
++            "encoder.layers.{bid}.norm_conv", # cohere-asr-v2
+         ),
+ 
+         MODEL_TENSOR.A_PER_DIM_K_SCALE: (
+diff --git a/src/llama-arch.cpp b/src/llama-arch.cpp
+index 7ce297e19a85..7b40695a33e1 100644
+--- a/src/llama-arch.cpp
++++ b/src/llama-arch.cpp
+@@ -99,6 +99,7 @@ static const std::map<llm_arch, const char *> LLM_ARCH_NAMES = {
+     { LLM_ARCH_BITNET,           "bitnet"           },
+     { LLM_ARCH_T5,               "t5"               },
+     { LLM_ARCH_T5ENCODER,        "t5encoder"        },
++    { LLM_ARCH_COHERE_ASR_V2,    "cohere_asr_v2"    },
+     { LLM_ARCH_JAIS,             "jais"             },
+     { LLM_ARCH_JAIS2,            "jais2"            },
+     { LLM_ARCH_NEMOTRON,         "nemotron"         },
+@@ -821,6 +822,8 @@ static const std::map<llm_tensor, const char *> LLM_TENSOR_NAMES = {
+     { LLM_TENSOR_DEC_CROSS_ATTN_V,                       "dec.blk.%d.cross_attn_v" },
+     { LLM_TENSOR_DEC_CROSS_ATTN_OUT,                     "dec.blk.%d.cross_attn_o" },
+     { LLM_TENSOR_DEC_CROSS_ATTN_REL_B,                   "dec.blk.%d.cross_attn_rel_b" },
++    { LLM_TENSOR_DEC_CROSS_ATTN_Q_NORM,                  "dec.blk.%d.cross_attn_q_norm" },
++    { LLM_TENSOR_DEC_CROSS_ATTN_K_NORM,                  "dec.blk.%d.cross_attn_k_norm" },
+     { LLM_TENSOR_DEC_FFN_NORM,                           "dec.blk.%d.ffn_norm" },
+     { LLM_TENSOR_DEC_FFN_GATE,                           "dec.blk.%d.ffn_gate" },
+     { LLM_TENSOR_DEC_FFN_DOWN,                           "dec.blk.%d.ffn_down" },
+@@ -1215,6 +1218,8 @@ static const std::map<llm_tensor, llm_tensor_info> LLM_TENSOR_INFOS = {
+     {LLM_TENSOR_DEC_ATTN_NORM,              {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
+     {LLM_TENSOR_DEC_CROSS_ATTN_NORM,        {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
+     {LLM_TENSOR_DEC_CROSS_ATTN_NORM_KV,     {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
++    {LLM_TENSOR_DEC_CROSS_ATTN_Q_NORM,      {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
++    {LLM_TENSOR_DEC_CROSS_ATTN_K_NORM,      {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
+     {LLM_TENSOR_DEC_FFN_NORM,               {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
+     {LLM_TENSOR_ENC_ATTN_NORM,              {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
+     {LLM_TENSOR_ENC_FFN_NORM,               {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
+@@ -1615,6 +1620,7 @@ bool llm_arch_supports_sm_tensor(const llm_arch & arch) {
+         case LLM_ARCH_GLM_DSA:
+         case LLM_ARCH_BITNET:
+         case LLM_ARCH_T5:
++        case LLM_ARCH_COHERE_ASR_V2:
+         case LLM_ARCH_NEMOTRON_H:
+         case LLM_ARCH_NEMOTRON_H_MOE:
+         case LLM_ARCH_GRANITE_HYBRID:
+@@ -1657,6 +1663,7 @@ bool llama_arch_supports_save(llm_arch arch) {
+         case LLM_ARCH_GEMMA3N:
+         case LLM_ARCH_BITNET:
+         case LLM_ARCH_T5:
++        case LLM_ARCH_COHERE_ASR_V2:
+         case LLM_ARCH_STEP35:
+         case LLM_ARCH_CLEF: // the head tensors are not saved
+         case LLM_ARCH_CLEF_OMNI:
+diff --git a/src/llama-arch.h b/src/llama-arch.h
+index 9e7eb99aaea9..fe0ad93049dc 100644
+--- a/src/llama-arch.h
++++ b/src/llama-arch.h
+@@ -103,6 +103,7 @@ enum llm_arch {
+     LLM_ARCH_BITNET,
+     LLM_ARCH_T5,
+     LLM_ARCH_T5ENCODER,
++    LLM_ARCH_COHERE_ASR_V2,
+     LLM_ARCH_JAIS,
+     LLM_ARCH_JAIS2,
+     LLM_ARCH_NEMOTRON,
+@@ -830,6 +831,8 @@ enum llm_tensor {
+     LLM_TENSOR_DEC_CROSS_ATTN_V,
+     LLM_TENSOR_DEC_CROSS_ATTN_OUT,
+     LLM_TENSOR_DEC_CROSS_ATTN_REL_B,
++    LLM_TENSOR_DEC_CROSS_ATTN_Q_NORM,
++    LLM_TENSOR_DEC_CROSS_ATTN_K_NORM,
+     LLM_TENSOR_DEC_FFN_NORM,
+     LLM_TENSOR_DEC_FFN_GATE,
+     LLM_TENSOR_DEC_FFN_DOWN,
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 4485e4436c40..356475ea32a1 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -2069,7 +2069,7 @@ int llama_context::encode(const llama_batch_ext & batch_inp) {
+     }
+ 
+     // TODO: hacky solution
+-    if (model.arch == LLM_ARCH_T5 && t_embd) {
++    if ((model.arch == LLM_ARCH_T5 || model.arch == LLM_ARCH_COHERE_ASR_V2) && t_embd) {
+         //cross.t_embd = t_embd;
+ 
+         synchronize();
+@@ -2667,7 +2667,7 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
+     bool has_embd_nextn = cparams.embeddings_nextn;
+ 
+     // TODO: hacky enc-dec support
+-    if (model.arch == LLM_ARCH_T5) {
++    if (model.arch == LLM_ARCH_T5 || model.arch == LLM_ARCH_COHERE_ASR_V2) {
+         has_logits = true;
+         has_embd   = true;
+     }
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+index 83c9f9444618..9902abab8c5d 100644
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -243,6 +243,8 @@ static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params
+             return new llama_model_t5(params);
+         case LLM_ARCH_T5ENCODER:
+             return new llama_model_t5encoder(params);
++        case LLM_ARCH_COHERE_ASR_V2:
++            return new llama_model_cohere_asr_v2(params);
+         case LLM_ARCH_JAIS:
+             return new llama_model_jais(params);
+         case LLM_ARCH_JAIS2:
+@@ -3994,6 +3996,7 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
+         case LLM_ARCH_BEAM:
+         case LLM_ARCH_KOLIBRI1:
+         case LLM_ARCH_DOMYN_EDGE:
++        case LLM_ARCH_COHERE_ASR_V2:
+             return LLAMA_ROPE_TYPE_NEOX;
+ 
+         case LLM_ARCH_DFLASH:
+@@ -4150,6 +4153,7 @@ bool llama_model_has_encoder(const llama_model * model) {
+     switch (model->arch) {
+         case LLM_ARCH_T5:
+         case LLM_ARCH_T5ENCODER:
++        case LLM_ARCH_COHERE_ASR_V2:
+         case LLM_ARCH_EAGLE3:
+         case LLM_ARCH_DFLASH:    return true;
+         default:                 return false;
+diff --git a/src/llama-model.h b/src/llama-model.h
+index 99509395e5c3..4214757a014f 100644
+--- a/src/llama-model.h
++++ b/src/llama-model.h
+@@ -294,6 +294,8 @@ struct llama_layer {
+     struct ggml_tensor * attn_post_norm  = nullptr;
+     struct ggml_tensor * ffn_sub_norm    = nullptr;
+     struct ggml_tensor * attn_norm_cross = nullptr;
++    struct ggml_tensor * attn_q_norm_cross = nullptr;
++    struct ggml_tensor * attn_k_norm_cross = nullptr;
+     struct ggml_tensor * attn_norm_enc   = nullptr;
+     struct ggml_tensor * ssm_norm        = nullptr;
+     struct ggml_tensor * ssm_dt_norm     = nullptr;
+diff --git a/src/models/cohere-asr-v2.cpp b/src/models/cohere-asr-v2.cpp
+new file mode 100644
+index 000000000000..26a4dddc1943
+--- /dev/null
++++ b/src/models/cohere-asr-v2.cpp
+@@ -0,0 +1,175 @@
++#include "models.h"
++
++// decoder of Cohere Transcribe 2, the audio encoder lives in mtmd
++// llama_encode() takes the mtmd embeddings and keeps them for the cross attention
++
++void llama_model_cohere_asr_v2::load_arch_hparams(llama_model_loader & ml) {
++    ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
++
++    uint32_t dec_start_token_id;
++    if (ml.get_key(LLM_KV_DECODER_START_TOKEN_ID, dec_start_token_id, false)) {
++        hparams.dec_start_token_id = dec_start_token_id;
++    }
++
++    type = LLM_TYPE_UNKNOWN;
++}
++
++void llama_model_cohere_asr_v2::load_arch_tensors(llama_model_loader &) {
++    LLAMA_LOAD_LOCALS;
++
++    const int64_t n_embd_q = n_embd_head_k * n_head;
++
++    tok_embd = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab}, 0);
++
++    output_norm = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM, "weight"), {n_embd}, 0);
++    output      = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD,  "weight"), {n_embd, n_vocab}, TENSOR_DUPLICATED);
++
++    for (int i = 0; i < n_layer; ++i) {
++        auto & layer = layers[i];
++
++        layer.attn_norm = create_tensor(tn(LLM_TENSOR_ATTN_NORM, "weight", i), {n_embd}, 0);
++        create_tensor_qkv(layer, i, n_embd, n_embd_q, n_embd_gqa, n_embd_gqa, 0);
++        layer.wo          = create_tensor(tn(LLM_TENSOR_ATTN_OUT,    "weight", i), {n_embd_q, n_embd}, 0);
++        layer.attn_q_norm = create_tensor(tn(LLM_TENSOR_ATTN_Q_NORM, "weight", i), {n_embd_head_k}, 0);
++        layer.attn_k_norm = create_tensor(tn(LLM_TENSOR_ATTN_K_NORM, "weight", i), {n_embd_head_k}, 0);
++
++        // cross attention has no gqa
++        layer.attn_norm_cross   = create_tensor(tn(LLM_TENSOR_DEC_CROSS_ATTN_NORM,   "weight", i), {n_embd}, 0);
++        layer.wq_cross          = create_tensor(tn(LLM_TENSOR_DEC_CROSS_ATTN_Q,      "weight", i), {n_embd, n_embd_q}, 0);
++        layer.wk_cross          = create_tensor(tn(LLM_TENSOR_DEC_CROSS_ATTN_K,      "weight", i), {n_embd, n_embd_q}, 0);
++        layer.wv_cross          = create_tensor(tn(LLM_TENSOR_DEC_CROSS_ATTN_V,      "weight", i), {n_embd, n_embd_q}, 0);
++        layer.wo_cross          = create_tensor(tn(LLM_TENSOR_DEC_CROSS_ATTN_OUT,    "weight", i), {n_embd_q, n_embd}, 0);
++        layer.attn_q_norm_cross = create_tensor(tn(LLM_TENSOR_DEC_CROSS_ATTN_Q_NORM, "weight", i), {n_embd_head_k}, 0);
++        layer.attn_k_norm_cross = create_tensor(tn(LLM_TENSOR_DEC_CROSS_ATTN_K_NORM, "weight", i), {n_embd_head_k}, 0);
++
++        layer.ffn_norm = create_tensor(tn(LLM_TENSOR_FFN_NORM, "weight", i), {n_embd}, 0);
++        layer.ffn_gate = create_tensor(tn(LLM_TENSOR_FFN_GATE, "weight", i), {n_embd,   n_ff}, 0);
++        layer.ffn_down = create_tensor(tn(LLM_TENSOR_FFN_DOWN, "weight", i), {  n_ff, n_embd}, 0);
++        layer.ffn_up   = create_tensor(tn(LLM_TENSOR_FFN_UP,   "weight", i), {n_embd,   n_ff}, 0);
++    }
++}
++
++// decoder
++template <>
++llama_model_cohere_asr_v2::graph<false>::graph(const llm_graph_params & params) : llm_graph_context(params) {
++    const int64_t n_embd_head = hparams.n_embd_head_v();
++    const float   kq_scale    = 1.0f / sqrtf(float(n_embd_head));
++
++    GGML_ASSERT(n_embd_head == hparams.n_embd_head_k());
++
++    ggml_tensor * cur;
++    ggml_tensor * inpL = build_inp_embd(model.tok_embd);
++
++    ggml_tensor * embd_enc = build_inp_cross_embd();
++    const int64_t n_enc    = embd_enc->ne[1];
++
++    ggml_tensor * inp_pos = build_inp_pos();
++
++    auto * inp_attn_self  = build_attn_inp_kv();
++    auto * inp_attn_cross = build_attn_inp_cross();
++
++    ggml_tensor * inp_out_ids = build_inp_out_ids();
++
++    for (int il = 0; il < n_layer; ++il) {
++        const auto & layer = model.layers[il];
++
++        // self attention
++        cur = build_norm(inpL, layer.attn_norm, NULL, LLM_NORM_RMS, il);
++        cb(cur, "attn_norm", il);
++        {
++            auto [Qcur, Kcur, Vcur] = build_qkv(layer, cur, n_embd_head, n_head, n_head_kv, il);
++
++            Qcur = build_norm(Qcur, layer.attn_q_norm, NULL, LLM_NORM_RMS, il);
++            Kcur = build_norm(Kcur, layer.attn_k_norm, NULL, LLM_NORM_RMS, il);
++            Qcur = build_rope(Qcur, inp_pos, il);
++            Kcur = build_rope(Kcur, inp_pos, il);
++
++            cur = build_attn(inp_attn_self,
++                    layer.wo, nullptr,
++                    Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, kq_scale, il);
++        }
++        ggml_tensor * inpCA = ggml_add(ctx0, cur, inpL);
++        cb(inpCA, "cross_inp", il);
++
++        // cross attention, no rope
++        cur = build_norm(inpCA, layer.attn_norm_cross, NULL, LLM_NORM_RMS, il);
++        cb(cur, "attn_norm_cross", il);
++        {
++            ggml_tensor * Qcur = build_lora_mm(layer.wq_cross, cur);
++            ggml_tensor * Kcur = build_lora_mm(layer.wk_cross, embd_enc);
++            ggml_tensor * Vcur = build_lora_mm(layer.wv_cross, embd_enc);
++
++            Qcur = ggml_reshape_3d(ctx0, Qcur, n_embd_head, n_head, n_tokens);
++            Kcur = ggml_reshape_3d(ctx0, Kcur, n_embd_head, n_head, n_enc);
++            Vcur = ggml_reshape_3d(ctx0, Vcur, n_embd_head, n_head, n_enc);
++
++            Qcur = build_norm(Qcur, layer.attn_q_norm_cross, NULL, LLM_NORM_RMS, il);
++            Kcur = build_norm(Kcur, layer.attn_k_norm_cross, NULL, LLM_NORM_RMS, il);
++            cb(Qcur, "Qcur_cross", il);
++            cb(Kcur, "Kcur_cross", il);
++
++            cur = build_attn(inp_attn_cross,
++                    layer.wo_cross, nullptr,
++                    Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, kq_scale, il);
++            cb(cur, "kqv_out_cross", il);
++        }
++        if (il == n_layer - 1 && inp_out_ids) {
++            cur   = ggml_get_rows(ctx0,   cur, inp_out_ids);
++            inpCA = ggml_get_rows(ctx0, inpCA, inp_out_ids);
++        }
++        ggml_tensor * ffn_inp = ggml_add(ctx0, cur, inpCA);
++        cb(ffn_inp, "ffn_inp", il);
++
++        cur = build_norm(ffn_inp, layer.ffn_norm, NULL, LLM_NORM_RMS, il);
++        cb(cur, "ffn_norm", il);
++
++        cur = build_ffn(cur,
++                layer.ffn_up,   NULL,
++                layer.ffn_gate, NULL,
++                layer.ffn_down, NULL,
++                NULL,
++                LLM_FFN_SILU, LLM_FFN_PAR, il);
++        cb(cur, "ffn_out", il);
++
++        cur = ggml_add(ctx0, cur, ffn_inp);
++        cur = build_cvec(cur, il);
++        cb(cur, "l_out", il);
++
++        inpL = cur;
++    }
++
++    cur = build_norm(inpL, model.output_norm, NULL, LLM_NORM_RMS, -1);
++    cb(cur, "result_norm", -1);
++    res->t_embd = cur;
++
++    cur = build_lora_mm(model.output, cur);
++    cb(cur, "result_output", -1);
++    res->t_logits = cur;
++
++    ggml_build_forward_expand(gf, cur);
++}
++
++// encoder: the input embeddings are already the encoder output
++template <>
++llama_model_cohere_asr_v2::graph<true>::graph(const llm_graph_params & params) : llm_graph_context(params) {
++    ggml_tensor * cur = build_inp_embd(model.tok_embd);
++
++    // copy, so the output is a graph node and not an input
++    cur = ggml_cont(ctx0, cur);
++    cb(cur, "result_norm", -1);
++    res->t_embd = cur;
++
++    ggml_build_forward_expand(gf, cur);
++}
++
++std::unique_ptr<llm_graph_context> llama_model_cohere_asr_v2::build_arch_graph(const llm_graph_params & params) const {
++    switch (params.gtype) {
++        case LLM_GRAPH_TYPE_ENCODER:
++            return std::make_unique<graph<true>>(params);
++        case LLM_GRAPH_TYPE_DEFAULT:
++        case LLM_GRAPH_TYPE_DECODER:
++            return std::make_unique<graph<false>>(params);
++        default:
++            GGML_ABORT("invalid graph type");
++    };
++}
+diff --git a/src/models/models.h b/src/models/models.h
+index ebb1f2113fca..376efa371b73 100644
+--- a/src/models/models.h
++++ b/src/models/models.h
+@@ -1836,6 +1836,19 @@ struct llama_model_t5encoder : public llama_model_base {
+     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
+ };
+ 
++struct llama_model_cohere_asr_v2 : public llama_model_base {
++    llama_model_cohere_asr_v2(const struct llama_model_params & params) : llama_model_base(params) {}
++    void load_arch_hparams(llama_model_loader & ml) override;
++    void load_arch_tensors(llama_model_loader & ml) override;
++
++    template <bool is_enc>
++    struct graph : public llm_graph_context {
++        graph(const llm_graph_params & params);
++    };
++
++    std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
++};
++
+ struct llama_model_jais : public llama_model_base {
+     llama_model_jais(const struct llama_model_params & params) : llama_model_base(params) {}
+     void load_arch_hparams(llama_model_loader & ml) override;
+diff --git a/tests/test-llama-archs.cpp b/tests/test-llama-archs.cpp
+index 479b5d2842dd..12a3b09374af 100644
+--- a/tests/test-llama-archs.cpp
++++ b/tests/test-llama-archs.cpp
+@@ -1531,7 +1531,7 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
+             continue;
+         }
+ 
+-        const bool encode = arch == LLM_ARCH_T5 || arch == LLM_ARCH_DREAM || arch == LLM_ARCH_LLADA || arch == LLM_ARCH_LLADA_MOE || arch == LLM_ARCH_RND1;
++        const bool encode = arch == LLM_ARCH_T5 || arch == LLM_ARCH_COHERE_ASR_V2 || arch == LLM_ARCH_DREAM || arch == LLM_ARCH_LLADA || arch == LLM_ARCH_LLADA_MOE || arch == LLM_ARCH_RND1;
+         for (bool moe : {false, true}) {
+             if (moe && !moe_implemented(arch)) {
+                 continue;
+@@ -1880,7 +1880,7 @@ static int test_kv_shift(const std::string & arch_filter, const size_t seed, con
+         if (arch == LLM_ARCH_EAGLE3 || arch == LLM_ARCH_DFLASH || arch == LLM_ARCH_GEMMA4_ASSISTANT) {
+             continue;
+         }
+-        const bool encode = arch == LLM_ARCH_T5 || arch == LLM_ARCH_DREAM || arch == LLM_ARCH_LLADA || arch == LLM_ARCH_LLADA_MOE || arch == LLM_ARCH_RND1;
++        const bool encode = arch == LLM_ARCH_T5 || arch == LLM_ARCH_COHERE_ASR_V2 || arch == LLM_ARCH_DREAM || arch == LLM_ARCH_LLADA || arch == LLM_ARCH_LLADA_MOE || arch == LLM_ARCH_RND1;
+         if (encode) {
+             continue;
+         }
+diff --git a/tools/mtmd/CMakeLists.txt b/tools/mtmd/CMakeLists.txt
+index 273c5148f418..8a283fb421a7 100644
+--- a/tools/mtmd/CMakeLists.txt
++++ b/tools/mtmd/CMakeLists.txt
+@@ -111,6 +111,7 @@ add_library(mtmd
+             models/youtuvl.cpp
+             models/yasa2.cpp
+             models/parakeet.cpp
++            models/cohere-asr-v2.cpp
+             )
+ 
+ set_target_properties(mtmd PROPERTIES
+diff --git a/tools/mtmd/models/cohere-asr-v2.cpp b/tools/mtmd/models/cohere-asr-v2.cpp
+new file mode 100644
+index 000000000000..c01881369256
+--- /dev/null
++++ b/tools/mtmd/models/cohere-asr-v2.cpp
+@@ -0,0 +1,99 @@
++#include "models.h"
++
++#include <cmath>
++
++// conv subsampling + macaron conformer with rope and qk norm, then a linear bridge to the decoder width
++ggml_cgraph * mtmd_graph_cohere_asr_v2::build() {
++    const int   n_layer = hparams.n_layer;
++    const int   n_embd  = hparams.n_embd;
++    const int   n_head  = hparams.n_head;
++    const int   d_head  = n_embd / n_head;
++    const int   dw_pad  = (hparams.audio_conv_kernel_size - 1) / 2;
++    const float eps     = hparams.eps;
++
++    // [time, freq] -> [freq, time]
++    ggml_tensor * inp = build_inp_raw(1);
++    ggml_tensor * cur = ggml_cont(ctx0, ggml_transpose(ctx0, inp));
++
++    // [freq, time, chan]
++    cur = ggml_conv_2d(ctx0, model.pre_encode_conv_X_w[0], cur, 2, 2, 1, 1, 1, 1);
++    cur = ggml_silu(ctx0, ggml_add(ctx0, cur, model.pre_encode_conv_X_b[0]));
++    for (int i : {2, 5}) {
++        cur = ggml_conv_2d_dw_direct(ctx0, model.pre_encode_conv_X_w[i], cur, 2, 2, 1, 1, 1, 1);
++        cur = ggml_add(ctx0, cur, model.pre_encode_conv_X_b[i]);
++        cur = ggml_conv_2d(ctx0, model.pre_encode_conv_X_w[i + 1], cur, 1, 1, 0, 0, 1, 1);
++        cur = ggml_silu(ctx0, ggml_add(ctx0, cur, model.pre_encode_conv_X_b[i + 1]));
++    }
++    cb(cur, "pre_conv", -1);
++
++    // [freq, time, chan] -> [freq * chan, time]
++    cur = ggml_cont(ctx0, ggml_permute(ctx0, cur, 0, 2, 1, 3));
++    cur = ggml_reshape_2d(ctx0, cur, cur->ne[0] * cur->ne[1], cur->ne[2]);
++    cur = ggml_add(ctx0, build_mm(model.pre_encode_out_w, cur), model.pre_encode_out_b);
++    cb(cur, "pre_enc_out", -1);
++
++    const int64_t n_pos = cur->ne[1];
++    ggml_tensor * pos = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_pos);
++    ggml_set_name(pos, "positions");
++    ggml_set_input(pos);
++
++    for (int il = 0; il < n_layer; il++) {
++        const auto & layer = model.layers[il];
++
++        // ffn 1, half step
++        ggml_tensor * x = build_norm(cur, layer.ff_norm_w, nullptr, NORM_TYPE_RMS, eps, il);
++        x = build_ffn(x, layer.ff_up_w, layer.ff_up_b, layer.ff_gate_w, layer.ff_gate_b, layer.ff_down_w, layer.ff_down_b, FFN_SILU, il);
++        cur = ggml_add(ctx0, cur, ggml_scale(ctx0, x, 0.5f));
++        cb(cur, "ffn1_out", il);
++
++        // self attention, qk norm is applied before rope
++        x = build_norm(cur, layer.ln_1_w, nullptr, NORM_TYPE_RMS, eps, il);
++        ggml_tensor * q = ggml_reshape_3d(ctx0, build_mm(layer.q_w, x), d_head, n_head, n_pos);
++        ggml_tensor * k = ggml_reshape_3d(ctx0, build_mm(layer.k_w, x), d_head, n_head, n_pos);
++        ggml_tensor * v = ggml_reshape_3d(ctx0, build_mm(layer.v_w, x), d_head, n_head, n_pos);
++        q = build_norm(q, layer.q_norm, nullptr, NORM_TYPE_RMS, eps, il);
++        k = build_norm(k, layer.k_norm, nullptr, NORM_TYPE_RMS, eps, il);
++        q = ggml_rope_ext(ctx0, q, pos, nullptr, d_head, GGML_ROPE_TYPE_NEOX, 0, 10000.0f, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
++        k = ggml_rope_ext(ctx0, k, pos, nullptr, d_head, GGML_ROPE_TYPE_NEOX, 0, 10000.0f, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
++        x = build_attn(layer.o_w, layer.o_b, q, k, v, nullptr, 1.0f / sqrtf((float) d_head), il);
++        cur = ggml_add(ctx0, cur, x);
++        cb(cur, "attn_out", il);
++
++        // conv module
++        x = build_norm(cur, layer.norm_conv_w, nullptr, NORM_TYPE_RMS, eps, il);
++        x = ggml_add(ctx0, build_mm(layer.conv_pw1_w, x), layer.conv_pw1_b);
++        {
++            const int64_t d = x->ne[0] / 2;
++            ggml_tensor * val  = ggml_view_2d(ctx0, x, d, x->ne[1], x->nb[1], 0);
++            ggml_tensor * gate = ggml_view_2d(ctx0, x, d, x->ne[1], x->nb[1], d * x->nb[0]);
++            x = ggml_mul(ctx0, val, ggml_sigmoid(ctx0, gate));
++        }
++        // use ggml_ssm_conv for f32 precision
++        x = ggml_cont(ctx0, ggml_transpose(ctx0, x));
++        x = ggml_pad_ext(ctx0, x, dw_pad, dw_pad, 0, 0, 0, 0, 0, 0);
++        x = ggml_ssm_conv(ctx0, x, layer.conv_dw_w);
++        x = ggml_add(ctx0, x, layer.conv_dw_b);
++        // batch norm, folded into conv_norm at conversion
++        x = ggml_add(ctx0, ggml_mul(ctx0, x, layer.conv_norm_w), layer.conv_norm_b);
++        x = ggml_silu(ctx0, x);
++        x = ggml_add(ctx0, build_mm(layer.conv_pw2_w, x), layer.conv_pw2_b);
++        cur = ggml_add(ctx0, cur, x);
++        cb(cur, "conv_out", il);
++
++        // ffn 2, half step
++        x = build_norm(cur, layer.ff_norm_1_w, nullptr, NORM_TYPE_RMS, eps, il);
++        x = build_ffn(x, layer.ff_up_1_w, layer.ff_up_1_b, layer.ff_gate_1_w, layer.ff_gate_1_b, layer.ff_down_1_w, layer.ff_down_1_b, FFN_SILU, il);
++        cur = ggml_add(ctx0, cur, ggml_scale(ctx0, x, 0.5f));
++        cb(cur, "layer_out", il);
++    }
++
++    cur = build_norm(cur, model.post_ln_w, nullptr, NORM_TYPE_RMS, eps, -1);
++    cb(cur, "encoder_out", -1);
++
++    cur = build_mm(model.mm_fc_w, cur);
++    cb(cur, "projected", -1);
++
++    ggml_build_forward_expand(gf, cur);
++
++    return gf;
++}
+diff --git a/tools/mtmd/models/models.h b/tools/mtmd/models/models.h
+index adc1c092227b..96a369175513 100644
+--- a/tools/mtmd/models/models.h
++++ b/tools/mtmd/models/models.h
+@@ -1068,6 +1068,14 @@ struct mtmd_graph_parakeet : mtmd_graph {
+     ggml_cgraph * build() override;
+ };
+ 
++struct mtmd_graph_cohere_asr_v2 : mtmd_graph {
++    // full attention over the clip, longer audio is cut at a quiet point before this length
++    static constexpr int max_chunk_seconds = 35;
++
++    mtmd_graph_cohere_asr_v2(mtmd_subcontext * ctx, const mtmd_image_f32 & img) : mtmd_graph(ctx, img) {}
++    ggml_cgraph * build() override;
++};
++
+ struct mtmd_graph_exaone4_5 : mtmd_graph {
+     mtmd_graph_exaone4_5(mtmd_subcontext * ctx, const mtmd_image_f32 & img) : mtmd_graph(ctx, img) {}
+     ggml_cgraph * build() override;
+diff --git a/tools/mtmd/mtmd-audio.cpp b/tools/mtmd/mtmd-audio.cpp
+index f7599ac09965..dd302811eba3 100644
+--- a/tools/mtmd/mtmd-audio.cpp
++++ b/tools/mtmd/mtmd-audio.cpp
+@@ -1928,6 +1928,110 @@ bool mtmd_audio_preprocessor_nemotron_transcribe::process(const float *
+     return true;
+ }
+ 
++//
++// mtmd_audio_preprocessor_cohere_asr_v2 implementation
++//
++
++// ref: CohereAsrFeatureExtractor._split_audio_chunks_energy
++static std::vector<std::pair<size_t, size_t>> cohere_asr_v2_split(const float * samples, size_t n_samples, size_t chunk_size, size_t search_size, size_t win) {
++    std::vector<std::pair<size_t, size_t>> chunks;
++    size_t idx = 0;
++    while (idx < n_samples) {
++        if (idx + chunk_size >= n_samples) {
++            chunks.push_back({idx, n_samples});
++            break;
++        }
++
++        // cut at the quietest window in the last search_size samples of the chunk
++        const size_t s0 = idx + chunk_size - search_size;
++        const size_t s1 = idx + chunk_size;
++        size_t split = (s0 + s1) / 2;
++        if (s1 - s0 > win) {
++            double min_energy = INFINITY;
++            for (size_t i = s0; i + win < s1; i += win) {
++                double energy = 0.0;
++                for (size_t j = 0; j < win; j++) {
++                    energy += (double) samples[i + j] * samples[i + j];
++                }
++                if (energy < min_energy) {
++                    min_energy = energy;
++                    split = i;
++                }
++            }
++        }
++
++        split = std::max(idx + 1, std::min(split, n_samples));
++        chunks.push_back({idx, split});
++        idx = split;
++    }
++    return chunks;
++}
++
++bool mtmd_audio_preprocessor_cohere_asr_v2::process(const float *                 samples,
++                                                    size_t                        n_samples,
++                                                    std::vector<mtmd_audio_mel> & output,
++                                                    bool                          shape_only) const {
++    const size_t sr          = hparams.audio_sample_rate;
++    const size_t chunk_size  = (size_t) hparams.audio_chunk_len * sr;
++    const size_t search_size = 5 * sr;
++    const size_t win         = sr / 10;
++
++    // audio up to chunk_size - search_size is never cut
++    std::vector<std::pair<size_t, size_t>> chunks;
++    if (n_samples <= chunk_size - search_size) {
++        chunks.push_back({0, n_samples});
++    } else {
++        chunks = cohere_asr_v2_split(samples, n_samples, chunk_size, search_size, win);
++    }
++
++    // note: no dither here, the reference adds 1e-5 seeded noise
++    for (const auto & [start, end] : chunks) {
++        const size_t  n_cur    = end - start;
++        const int64_t n_frames = n_cur / hparams.audio_hop_len;
++        if (n_frames < 2) {
++            // too short to normalize, only a tail of a few ms can be this short
++            continue;
++        }
++
++        mtmd_audio_mel mel;
++        if (!log_mel(samples + start, n_cur, mel, shape_only)) {
++            return false;
++        }
++        GGML_ASSERT(mel.n_len >= n_frames);
++
++        // keep the valid frames only, normalize each mel bin over them
++        if (!shape_only) {
++            for (int64_t j = 0; j < mel.n_mel; j++) {
++                const float * src = mel.data.data() + j * mel.n_len;
++                float       * dst = mel.data.data() + j * n_frames;
++
++                double sum = 0.0;
++                for (int64_t i = 0; i < n_frames; i++) {
++                    sum += src[i];
++                }
++                const double mean = sum / n_frames;
++
++                double sq_sum = 0.0;
++                for (int64_t i = 0; i < n_frames; i++) {
++                    const double d = src[i] - mean;
++                    sq_sum += d * d;
++                }
++                const double denom = std::sqrt(sq_sum / (n_frames - 1)) + 1e-5;
++
++                // dst never runs ahead of src, so the rows can be packed in place
++                for (int64_t i = 0; i < n_frames; i++) {
++                    dst[i] = (float) ((src[i] - mean) / denom);
++                }
++            }
++        }
++        mel.n_len     = n_frames;
++        mel.n_len_org = n_frames;
++        mel.data.resize(mel.n_mel * n_frames);
++        output.push_back(std::move(mel));
++    }
++    return !output.empty();
++}
++
+ 
+ // mtmd_audio_preprocessor_gemma4ua
+ //
+diff --git a/tools/mtmd/mtmd-audio.h b/tools/mtmd/mtmd-audio.h
+index a4c62469ba8f..81b6011e16a2 100644
+--- a/tools/mtmd/mtmd-audio.h
++++ b/tools/mtmd/mtmd-audio.h
+@@ -308,6 +308,12 @@ struct mtmd_audio_preprocessor_nemotron_transcribe : mtmd_audio_preprocessor_par
+     bool process(const float * samples, size_t n_samples, std::vector<mtmd_audio_mel> & output, bool shape_only) const override;
+ };
+ 
++// long audio is cut at the quietest point near the max chunk length, each chunk is normalized on its own
++struct mtmd_audio_preprocessor_cohere_asr_v2 : mtmd_audio_preprocessor_parakeet {
++    mtmd_audio_preprocessor_cohere_asr_v2(const mtmd_model * model) : mtmd_audio_preprocessor_parakeet(model) { }
++    bool process(const float * samples, size_t n_samples, std::vector<mtmd_audio_mel> & output, bool shape_only) const override;
++};
++
+ //
+ // zonos3 iSTFT head, streaming: 2 iSTFT branches, FIR mixer, 44160 -> 44100 Hz resampler
+ // ported from the reference ggml runtime (zac.cpp)
+diff --git a/tools/mtmd/mtmd-cli.cpp b/tools/mtmd/mtmd-cli.cpp
+index 8fc8d1b892ce..4e219c90b8f3 100644
+--- a/tools/mtmd/mtmd-cli.cpp
++++ b/tools/mtmd/mtmd-cli.cpp
+@@ -101,6 +101,7 @@ struct mtmd_cli_context {
+     llama_tokens antiprompt_tokens;
+ 
+     int n_threads    = 1;
++    int n_predict    = INT_MAX;
+     llama_pos n_past = 0;
+ 
+     common_debug_cb_user_data cb_data;
+@@ -428,7 +429,7 @@ static int eval_message(mtmd_cli_context & ctx, common_chat_msg & msg) {
+ 
+     // batch encode all media chunks, then decode each
+     size_t n_chunks = mtmd_input_chunks_size(chunks.ptr.get());
+-    for (size_t i = 0; i < n_chunks; i++) {
++    auto eval_chunk = [&](size_t i) -> int {
+         auto chunk = mtmd_input_chunks_get(chunks.ptr.get(), i);
+         auto chunk_type = mtmd_input_chunk_get_type(chunk);
+ 
+@@ -514,6 +515,42 @@ static int eval_message(mtmd_cli_context & ctx, common_chat_msg & msg) {
+             }
+             ctx.n_past = new_n_past;
+         }
++        return 0;
++    };
++
++    std::vector<size_t> media_idx;
++    for (size_t i = 0; i < n_chunks; i++) {
++        if (mtmd_input_chunk_get_type(mtmd_input_chunks_get(chunks.ptr.get(), i)) != MTMD_INPUT_CHUNK_TYPE_TEXT) {
++            media_idx.push_back(i);
++        }
++    }
++
++    // the cross attention of an encoder-decoder model sees one media chunk, so each one gets its own response
++    // the response to the last one is generated by the caller
++    const bool is_enc_dec = llama_model_has_encoder(ctx.model) && llama_model_has_decoder(ctx.model);
++    if (is_enc_dec && media_idx.size() > 1) {
++        for (size_t m = 0; m < media_idx.size(); m++) {
++            if (m > 0) {
++                llama_memory_clear(llama_get_memory(ctx.lctx), true);
++                common_sampler_reset(ctx.smpl);
++                ctx.n_past = 0;
++            }
++            for (size_t i = 0; i < n_chunks; i++) {
++                const bool is_text = mtmd_input_chunk_get_type(mtmd_input_chunks_get(chunks.ptr.get(), i)) == MTMD_INPUT_CHUNK_TYPE_TEXT;
++                if ((is_text || i == media_idx[m]) && eval_chunk(i)) {
++                    return 1;
++                }
++            }
++            if (m + 1 < media_idx.size() && generate_response(ctx, ctx.n_predict)) {
++                return 1;
++            }
++        }
++    } else {
++        for (size_t i = 0; i < n_chunks; i++) {
++            if (eval_chunk(i)) {
++                return 1;
++            }
++        }
+     }
+ 
+     LOG("\n");
+@@ -550,6 +587,7 @@ int main(int argc, char ** argv) {
+     bool is_single_turn = !params.prompt.empty() && !params.image.empty();
+ 
+     int n_predict = params.n_predict < 0 ? INT_MAX : params.n_predict;
++    ctx.n_predict = n_predict;
+ 
+     console::init(params.simple_io, params.use_color);
+     atexit([]() { console::cleanup(); });
+diff --git a/tools/mtmd/mtmd-graph.cpp b/tools/mtmd/mtmd-graph.cpp
+index 6d0a19f6d85a..3a3c6026e4ee 100644
+--- a/tools/mtmd/mtmd-graph.cpp
++++ b/tools/mtmd/mtmd-graph.cpp
+@@ -1171,6 +1171,10 @@ std::unique_ptr<mtmd_graph> mtmd_get_graph_builder(mtmd_subcontext * ctx, const
+             {
+                 builder = std::make_unique<mtmd_graph_parakeet>(ctx, img);
+             } break;
++        case PROJECTOR_TYPE_COHERE_ASR_V2:
++            {
++                builder = std::make_unique<mtmd_graph_cohere_asr_v2>(ctx, img);
++            } break;
+         case PROJECTOR_TYPE_NEMOTRON_TRANSCRIBE:
+             {
+                 builder = std::make_unique<mtmd_graph_nemotron_transcribe>(ctx, img, params ? params->enc_state : nullptr);
+diff --git a/tools/mtmd/mtmd-helper.cpp b/tools/mtmd/mtmd-helper.cpp
+index 165936d80c1a..9cfd1b07e520 100644
+--- a/tools/mtmd/mtmd-helper.cpp
++++ b/tools/mtmd/mtmd-helper.cpp
+@@ -156,6 +156,18 @@ int32_t mtmd_helper_decode_image_chunk(
+         batch_embd.set_position_normal(n_past, seq_id);
+     }
+ 
++    // encoder-decoder: the embeddings go to the cross attention, they take no position in the decoder
++    if (llama_model_has_encoder(model) && llama_model_has_decoder(model)) {
++        LOG_INF("encoding %s for cross attention, n_tokens = %d\n", name, n_tokens);
++        int32_t ret = llama_process(lctx, LLAMA_PROCESS_TYPE_ENCODE, batch_embd.render(lctx, 0, n_tokens));
++        if (ret != 0) {
++            LOG_ERR("failed to encode %s\n", name);
++            return ret;
++        }
++        *new_n_past = n_past;
++        return 0;
++    }
++
+     const bool use_non_causal = mtmd_decode_use_non_causal(ctx, chunk);
+     const scope_non_causal non_causal(lctx, use_non_causal);
+ 
+diff --git a/tools/mtmd/mtmd-impl.h b/tools/mtmd/mtmd-impl.h
+index 9c478350568f..3fe04ed7cdb6 100644
+--- a/tools/mtmd/mtmd-impl.h
++++ b/tools/mtmd/mtmd-impl.h
+@@ -401,6 +401,7 @@
+ #define TN_FFN_NORM        "%s.blk.%d.ffn_norm.%s"
+ #define TN_FFN_NORM_1      "%s.blk.%d.ffn_norm_1.%s"
+ #define TN_FFN_UP_1        "%s.blk.%d.ffn_up_1.%s"
++#define TN_FFN_GATE_1      "%s.blk.%d.ffn_gate_1.%s"
+ #define TN_FFN_DOWN_1      "%s.blk.%d.ffn_down_1.%s"
+ #define TN_POS_BIAS_U      "%s.blk.%d.pos_bias_u"
+ #define TN_POS_BIAS_V      "%s.blk.%d.pos_bias_v"
+@@ -606,6 +607,7 @@ enum projector_type {
+     PROJECTOR_TYPE_MINICPM_OCR_1_0,
+     PROJECTOR_TYPE_GRANITE_SPEECH,
+     PROJECTOR_TYPE_NEMOTRON_TRANSCRIBE,
++    PROJECTOR_TYPE_COHERE_ASR_V2,
+     PROJECTOR_TYPE_MIMOVL,
+     PROJECTOR_TYPE_MAGEVL,
+     PROJECTOR_TYPE_MINIMAX_M3,
+@@ -708,6 +710,7 @@ static std::map<projector_type, std::string> PROJECTOR_TYPE_NAMES = {
+     { PROJECTOR_TYPE_MINICPM_OCR_1_0,   "minicpm_ocr_1_0"},
+     { PROJECTOR_TYPE_GRANITE_SPEECH,    "granite_speech"},
+     { PROJECTOR_TYPE_NEMOTRON_TRANSCRIBE, "nemotron_transcribe"},
++    { PROJECTOR_TYPE_COHERE_ASR_V2,     "cohere_asr_v2"},
+     { PROJECTOR_TYPE_MIMOVL,            "mimovl"},
+     { PROJECTOR_TYPE_MAGEVL,            "magevl"},
+     { PROJECTOR_TYPE_MINIMAX_M3,        "minimax_m3"},
+diff --git a/tools/mtmd/mtmd-model.cpp b/tools/mtmd/mtmd-model.cpp
+index 889efe108583..be866482034d 100644
+--- a/tools/mtmd/mtmd-model.cpp
++++ b/tools/mtmd/mtmd-model.cpp
+@@ -413,6 +413,23 @@ struct mtmd_model_loader {
+                         using nt = mtmd_graph_nemotron_transcribe;
+                         hparams.warmup_audio_size = (nt::window_left + nt::window_core + nt::window_right) * hparams.subsampling_factor;
+                     } break;
++                case PROJECTOR_TYPE_COHERE_ASR_V2:
++                    {
++                        get_u32(KEY_AUDIO_SUBSMPL_FACTOR, hparams.subsampling_factor);
++                        get_u32(KEY_A_CONV_KERNEL_SIZE,   hparams.audio_conv_kernel_size);
++                        if (hparams.subsampling_factor != 8) {
++                            throw std::runtime_error(mtmd_format("%s: unsupported subsampling factor %d\n", __func__, hparams.subsampling_factor));
++                        }
++                        if (hparams.audio_conv_kernel_size <= 0 || hparams.audio_conv_kernel_size % 2 == 0) {
++                            throw std::runtime_error(mtmd_format("%s: conv kernel size must be odd, got %d\n", __func__, hparams.audio_conv_kernel_size));
++                        }
++                        hparams.audio_chunk_len   = mtmd_graph_cohere_asr_v2::max_chunk_seconds;
++                        hparams.audio_sample_rate = 16000;
++                        hparams.audio_n_fft       = 512;
++                        hparams.audio_window_len  = 400;
++                        hparams.audio_hop_len     = 160;
++                        hparams.warmup_audio_size = hparams.audio_chunk_len * hparams.audio_sample_rate / hparams.audio_hop_len;
++                    } break;
+                 case PROJECTOR_TYPE_IDEFICS3:
+                     {
+                         // use default llava-uhd preprocessing params
+@@ -4240,6 +4257,44 @@ struct mtmd_model_loader {
+                     model.mm_model_mlp_2_w = get_tensor(mtmd_format(TN_MVLM_PROJ_MLP, 1, "weight"));
+                     model.mm_model_mlp_3_w = get_tensor(mtmd_format(TN_MVLM_PROJ_MLP, 3, "weight"));
+                 } break;
++            case PROJECTOR_TYPE_COHERE_ASR_V2:
++                {
++                    hparams.mel_filters = get_vector(TN_MEL_FILTERS);
++                    hparams.window      = get_vector(TN_WINDOW);
++
++                    for (int i : {0, 2, 3, 5, 6}) {
++                        model.pre_encode_conv_X_w[i] = get_tensor(mtmd_format(TN_CONV1D, i, "weight"));
++                        model.pre_encode_conv_X_b[i] = get_tensor(mtmd_format(TN_CONV1D, i, "bias"));
++                    }
++                    model.pre_encode_out_w = get_tensor(mtmd_format(TN_PRE_ENCODE_OUT, "weight"));
++                    model.pre_encode_out_b = get_tensor(mtmd_format(TN_PRE_ENCODE_OUT, "bias"));
++
++                    // attn, ffn1 and the final norm (post_ln) come from the generic loader
++                    for (int il = 0; il < hparams.n_layer; ++il) {
++                        auto & layer = model.layers[il];
++
++                        layer.conv_pw1_w  = get_tensor(mtmd_format(TN_CONV_PW1,  prefix, il, "weight"));
++                        layer.conv_pw1_b  = get_tensor(mtmd_format(TN_CONV_PW1,  prefix, il, "bias"));
++                        layer.conv_dw_w   = get_tensor(mtmd_format(TN_CONV_DW,   prefix, il, "weight"));
++                        layer.conv_dw_b   = get_tensor(mtmd_format(TN_CONV_DW,   prefix, il, "bias"));
++                        layer.conv_norm_w = get_tensor(mtmd_format(TN_CONV_NORM, prefix, il, "weight"));
++                        layer.conv_norm_b = get_tensor(mtmd_format(TN_CONV_NORM, prefix, il, "bias"));
++                        layer.conv_pw2_w  = get_tensor(mtmd_format(TN_CONV_PW2,  prefix, il, "weight"));
++                        layer.conv_pw2_b  = get_tensor(mtmd_format(TN_CONV_PW2,  prefix, il, "bias"));
++                        layer.norm_conv_w = get_tensor(mtmd_format(TN_NORM_CONV, prefix, il, "weight"));
++
++                        layer.ff_norm_w   = get_tensor(mtmd_format(TN_FFN_NORM,   prefix, il, "weight"));
++                        layer.ff_norm_1_w = get_tensor(mtmd_format(TN_FFN_NORM_1, prefix, il, "weight"));
++                        layer.ff_up_1_w   = get_tensor(mtmd_format(TN_FFN_UP_1,   prefix, il, "weight"));
++                        layer.ff_up_1_b   = get_tensor(mtmd_format(TN_FFN_UP_1,   prefix, il, "bias"));
++                        layer.ff_gate_1_w = get_tensor(mtmd_format(TN_FFN_GATE_1, prefix, il, "weight"));
++                        layer.ff_gate_1_b = get_tensor(mtmd_format(TN_FFN_GATE_1, prefix, il, "bias"));
++                        layer.ff_down_1_w = get_tensor(mtmd_format(TN_FFN_DOWN_1, prefix, il, "weight"));
++                        layer.ff_down_1_b = get_tensor(mtmd_format(TN_FFN_DOWN_1, prefix, il, "bias"));
++                    }
++
++                    model.mm_fc_w = get_tensor(mtmd_format(TN_MM_AUDIO_FC, "weight"));
++                } break;
+             case PROJECTOR_TYPE_NEMOTRON_TRANSCRIBE:
+                 {
+                     hparams.mel_filters = get_vector(TN_MEL_FILTERS);
+@@ -5105,6 +5160,7 @@ int mtmd_model::n_output_tokens(const mtmd_image_f32 * img) const {
+             } break;
+         case PROJECTOR_TYPE_NEMOTRON_TRANSCRIBE:
+         case PROJECTOR_TYPE_PARAKEET:
++        case PROJECTOR_TYPE_COHERE_ASR_V2:
+             {
+                 n_patches = (img->nx() + (params.subsampling_factor - 1)) / params.subsampling_factor;
+             } break;
+@@ -5307,6 +5363,7 @@ int mtmd_model::n_mmproj_embd() const {
+             return mm_model_proj->ne[1];
+         case PROJECTOR_TYPE_QWEN2A:
+         case PROJECTOR_TYPE_NEMOTRON_TRANSCRIBE:
++        case PROJECTOR_TYPE_COHERE_ASR_V2:
+             return mm_fc_w->ne[1];
+         case PROJECTOR_TYPE_QWEN3A:
+         case PROJECTOR_TYPE_HIGGS_AUDIO:
+diff --git a/tools/mtmd/mtmd-model.h b/tools/mtmd/mtmd-model.h
+index 9c6bd3748b8d..809234805ee8 100644
+--- a/tools/mtmd/mtmd-model.h
++++ b/tools/mtmd/mtmd-model.h
+@@ -413,6 +413,8 @@ struct mtmd_layer {
+     ggml_tensor * ff_norm_1_b   = nullptr;
+     ggml_tensor * ff_up_1_w     = nullptr;
+     ggml_tensor * ff_up_1_b     = nullptr;
++    ggml_tensor * ff_gate_1_w   = nullptr;
++    ggml_tensor * ff_gate_1_b   = nullptr;
+     ggml_tensor * ff_down_1_w   = nullptr;
+     ggml_tensor * ff_down_1_b   = nullptr;
+     ggml_tensor * pos_bias_u    = nullptr;
+diff --git a/tools/mtmd/mtmd-subcontext.cpp b/tools/mtmd/mtmd-subcontext.cpp
+index 42e6265fd5cf..944c0eb4bded 100644
+--- a/tools/mtmd/mtmd-subcontext.cpp
++++ b/tools/mtmd/mtmd-subcontext.cpp
+@@ -731,6 +731,7 @@ bool mtmd_audio_log_mel(const mtmd_audio_mel_config & config, const float * samp
+ 
+ bool mtmd_subcontext::encode_image(int n_threads, const mtmd_image_f32 * img, std::vector<float> & out_vec) {
+     mtmd_image_f32_batch imgs;
++    imgs.is_audio = model.modality == MTMD_MODALITY_AUDIO;
+     mtmd_image_f32 img_copy = *img;
+     imgs.entries.push_back(std::move(img_copy));
+ 
+@@ -2847,6 +2848,15 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
+                     set_input_f32("spk_prev", params->enc_state->spk_prev);
+                 }
+             } break;
++        case PROJECTOR_TYPE_COHERE_ASR_V2:
++            {
++                GGML_ASSERT(imgs.entries.size() == 1);
++                std::vector<int32_t> positions(ggml_nelements(get_inp_tensor("positions")));
++                for (size_t i = 0; i < positions.size(); i++) {
++                    positions[i] = (int32_t) i;
++                }
++                set_input_i32("positions", positions);
++            } break;
+         case PROJECTOR_TYPE_PARAKEET:
+             {
+                 GGML_ASSERT(imgs.entries.size() == 1);
+diff --git a/tools/mtmd/mtmd.cpp b/tools/mtmd/mtmd.cpp
+index 0be3e2596848..d073f7096aea 100644
+--- a/tools/mtmd/mtmd.cpp
++++ b/tools/mtmd/mtmd.cpp
+@@ -1529,6 +1529,10 @@ struct mtmd_context {
+                 {
+                     audio_preproc = std::make_unique<mtmd_audio_preprocessor_nemotron_transcribe>(models.a.get());
+                 } break;
++            case PROJECTOR_TYPE_COHERE_ASR_V2:
++                {
++                    audio_preproc = std::make_unique<mtmd_audio_preprocessor_cohere_asr_v2>(models.a.get());
++                } break;
+             case PROJECTOR_TYPE_GEMMA4UA:
+                 {
+                     aud_beg = "<|audio>";
+@@ -1870,21 +1874,35 @@ struct mtmd_tokenizer {
+         }
+ 
+         if (vocab != nullptr) {
+-            if (add_special && llama_vocab_get_add_bos(vocab)) {
++            // an encoder-decoder model starts the decoder sequence with its decoder start token instead of BOS
++            // its media chunks go to the encoder, so the token goes to the first text chunk, after them
++            const llama_model * tmodel = ctx->text_model;
++            const bool is_enc_dec = tmodel && llama_model_has_encoder(tmodel) && llama_model_has_decoder(tmodel);
++            llama_token tok_first = LLAMA_TOKEN_NULL;
++            if (is_enc_dec) {
++                tok_first = llama_model_decoder_start_token(tmodel);
++            } else if (llama_vocab_get_add_bos(vocab)) {
++                tok_first = llama_vocab_bos(vocab);
++            }
++            if (add_special && tok_first != LLAMA_TOKEN_NULL) {
++                size_t i_first = 0;
++                while (is_enc_dec && i_first < cur.entries.size() && cur.entries[i_first].type != MTMD_INPUT_CHUNK_TYPE_TEXT) {
++                    i_first++;
++                }
+                 // if first chunk is text, we add BOS token to first text chunk
+                 // otherwise, create a new text chunk with BOS token
+-                if (!cur.entries.empty() && cur.entries[0].type == MTMD_INPUT_CHUNK_TYPE_TEXT) {
++                if (i_first < cur.entries.size() && cur.entries[i_first].type == MTMD_INPUT_CHUNK_TYPE_TEXT) {
+                     // add BOS token to the beginning of first text chunk
+-                    cur.entries[0].tokens_text.insert(cur.entries[0].tokens_text.begin(), llama_vocab_bos(vocab));
++                    cur.entries[i_first].tokens_text.insert(cur.entries[i_first].tokens_text.begin(), tok_first);
+                 } else {
+                     // create a new text chunk with BOS token at the beginning
+                     mtmd_input_chunk bos_chunk{
+                         MTMD_INPUT_CHUNK_TYPE_TEXT,
+-                        {llama_vocab_bos(vocab)},
++                        {tok_first},
+                         nullptr, // image tokens
+                         nullptr, // audio tokens
+                     };
+-                    cur.entries.insert(cur.entries.begin(), std::move(bos_chunk));
++                    cur.entries.insert(cur.entries.begin() + i_first, std::move(bos_chunk));
+                 }
+             }
+ 
+diff --git a/tools/server/server-common.h b/tools/server/server-common.h
+index 6762730ec86c..283f4da17f0d 100644
+--- a/tools/server/server-common.h
++++ b/tools/server/server-common.h
+@@ -229,6 +229,8 @@ struct server_tokens {
+ 
+     const mtmd::input_chunk_ptr & find_chunk(size_t idx) const;
+ 
++    size_t n_media() const { return map_idx_to_media.size(); }
++
+     // find next media chunk after idx
+     // returns a pair of pointer to the chunk (nullptr if not found) and its start index in tokens
+     std::pair<const mtmd::input_chunk_ptr *, size_t> find_next_media_chunk(size_t idx) const;
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index 85eb49e13536..b143ea71f635 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -1065,6 +1065,9 @@ struct server_context_impl {
+     // prompt of the "asr" chat template, for live ASR
+     llama_tokens asr_prompt;
+ 
++    // its cross attention state is not part of the cached prompt, and it is shared by the slots
++    bool is_enc_dec = false;
++
+     bool has_cap_tts() const {
+         return mtmd_cap.audio_gen;
+     }
+@@ -1122,6 +1125,7 @@ struct server_context_impl {
+     common_speculative_init_result_ptr spec_init;
+ 
+     common_context_seq_rm_type ctx_tgt_seq_rm_type = COMMON_CONTEXT_SEQ_RM_TYPE_NO;
++
+     common_context_seq_rm_type ctx_dft_seq_rm_type = COMMON_CONTEXT_SEQ_RM_TYPE_NO;
+ 
+     common_speculative_ptr spec;
+@@ -1356,6 +1360,12 @@ struct server_context_impl {
+ 
+         vocab = llama_model_get_vocab(model_tgt);
+ 
++        is_enc_dec = llama_model_has_encoder(model_tgt) && llama_model_has_decoder(model_tgt);
++        if (is_enc_dec && params_base.n_parallel != 1) {
++            SRV_ERR("%s", "encoder-decoder models only support one slot (-np 1)\n");
++            return false;
++        }
++
+         try {
+             decision.init(model_tgt);
+         } catch (const std::exception & e) {
+@@ -4098,7 +4108,8 @@ struct server_context_impl {
+                                 return;
+                             }
+ 
+-                            if (slot.task->params.cache_prompt && !slot.task->is_stateless()) {
++                            // an encoder-decoder model processes the prompt again, so its media chunks go to the encoder again
++                            if (slot.task->params.cache_prompt && !slot.task->is_stateless() && !is_enc_dec) {
+                                 // reuse any previously computed tokens that are common with the new prompt
+                                 n_past = slot.prompt.tokens.get_common_prefix(input_tokens);
+ 
+@@ -5350,6 +5361,12 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
+         // tasks.reserve(inputs.size()); // TODO: this is inaccurate due to child tasks
+ 
+         for (size_t i = 0; i < inputs.size(); i++) {
++            // the cross attention reads the output of one encode, a long audio gives one media chunk per segment
++            // TODO: one task per media chunk, then join the transcripts
++            if (ctx_server.is_enc_dec && inputs[i].n_media() > 1) {
++                throw std::invalid_argument("this encoder-decoder model takes a single media chunk, the audio may be too long");
++            }
++
+             server_task task = server_task(type);
+ 
+             task.id = rd.get_new_id();
+diff --git a/tools/server/server-task.cpp b/tools/server/server-task.cpp
+index 54c4ae5f684f..9ba5faba47b7 100644
+--- a/tools/server/server-task.cpp
++++ b/tools/server/server-task.cpp
+@@ -240,6 +240,11 @@ json result_prompt_progress::to_json() const {
+     };
+ }
+ 
++static std::string string_lstrip_space(const std::string & str) {
++    const size_t start = str.find_first_not_of(" \t\n\r");
++    return start == std::string::npos ? std::string() : str.substr(start);
++}
++
+ static inline std::string stop_type_to_str(stop_type type) {
+     switch (type) {
+         case STOP_TYPE_EOS:   return "eos";
+@@ -719,7 +724,7 @@ json server_task_result_cmpl_final::to_json_oaicompat_resp_stream() {
+ json server_task_result_cmpl_final::to_json_oaicompat_asr() {
+     json event = json {
+         {"type",  "transcript.text.done"},
+-        {"text",  oaicompat_msg.content},
++        {"text",  string_lstrip_space(oaicompat_msg.content)},
+         {"usage", json {
+             {"type",         "tokens"},
+             {"input_tokens",  n_prompt_tokens},
+@@ -1006,6 +1011,7 @@ void server_task_result_cmpl_partial::update(task_result_state & state) {
+     // Copy current state for use in to_json_*() (reflects state BEFORE this chunk)
+     thinking_block_started = state.thinking_block_started;
+     text_block_started     = state.text_block_started;
++    asr_text_started       = state.asr_text_started;
+ 
+     oai_resp_created       = state.oai_resp_created;
+     oai_resp_id            = state.oai_resp_id;
+@@ -1028,6 +1034,9 @@ void server_task_result_cmpl_partial::update(task_result_state & state) {
+         if (!diff.content_delta.empty() && !state.text_block_started) {
+             state.text_block_started = true;
+         }
++        if (!string_lstrip_space(diff.content_delta).empty()) {
++            state.asr_text_started = true;
++        }
+         if (!diff.tool_call_delta.name.empty()) {
+             state.oai_resp_fc_id = diff.tool_call_delta.id;
+         }
+@@ -1337,12 +1346,16 @@ json server_task_result_cmpl_partial::to_json_oaicompat_resp() {
+ json server_task_result_cmpl_partial::to_json_oaicompat_asr() {
+     // only the parsed content is the transcript, e.g. the "language XXX" prefix of Qwen3-ASR is reasoning
+     json events = json::array();
++    bool started = asr_text_started;
+     for (const auto & diff : oaicompat_msg_diffs) {
+-        if (!diff.content_delta.empty()) {
++        // no leading space in the transcript
++        const std::string delta = started ? diff.content_delta : string_lstrip_space(diff.content_delta);
++        if (!delta.empty()) {
+             events.push_back({
+                 {"type", "transcript.text.delta"},
+-                {"delta", diff.content_delta},
++                {"delta", delta},
+             });
++            started = true;
+         }
+     }
+     return events;
+diff --git a/tools/server/server-task.h b/tools/server/server-task.h
+index 865b4c94c7e4..aa190ebaec2d 100644
+--- a/tools/server/server-task.h
++++ b/tools/server/server-task.h
+@@ -146,6 +146,9 @@ struct task_result_state {
+     bool thinking_block_started = false;
+     bool text_block_started = false;
+ 
++    // transcriptions API: true if a non-space char was sent
++    bool asr_text_started = false;
++
+     // for OpenAI Responses streaming API
+     bool oai_resp_created = false;
+     const std::string oai_resp_id;
+@@ -512,6 +515,7 @@ struct server_task_result_cmpl_partial : server_task_result {
+     // Streaming state copied from task_result_state for this chunk
+     bool thinking_block_started = false;
+     bool text_block_started     = false;
++    bool asr_text_started       = false;
+ 
+     // for OpenAI Responses API
+     bool oai_resp_created = false;
+diff --git a/tools/server/server.cpp b/tools/server/server.cpp
+index 1d1774ab5eca..518960d7f7dc 100644
+--- a/tools/server/server.cpp
++++ b/tools/server/server.cpp
+@@ -138,6 +138,12 @@ static bool server_prepare_params(common_params & params, server_role_type role_
+             params.n_batch = params.n_ubatch;
+         }
+ 
++        // TODO @ngxson : fix this after the refactoring of the mtmd_encode interface, so the slots can run in parallel
++        if (params.n_parallel != 1 && common_get_gguf_info(params.model.path).is_enc_dec) {
++            SRV_WRN("%s", "encoder-decoder model, using n_parallel = 1\n");
++            params.n_parallel = 1;
++        }
++
+         if (params.n_parallel < 0) {
+             SRV_TRC("%s", "n_parallel is set to auto, using n_parallel = 4 and kv_unified = true\n");
+ 
