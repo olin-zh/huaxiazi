@@ -45,6 +45,7 @@ let waiting = [];        // 回答还没完时又发的话，排队等着：{ ch
 const N = window.Native || {
   engine: () => JSON.stringify({ state: window.fakeState || 'ready', port: +(localStorage.devPort || 18080), model: 'qwen4-les-hexagon.gguf', vision: true, installed: true, source: 'mobiinfer', voice: window.fakeV, ...window.fakeB }),
   fetch(id, url) { fetch(`http://127.0.0.1:${localStorage.devPort || 18080}/web?u=${encodeURIComponent(url)}`).then(async (r) => onFetch(id, r.status, url, await r.text()), () => onFetch(id, 0, url, '')); },
+  fetchImage(id, url) { fetch(`http://127.0.0.1:${localStorage.devPort || 18080}/img?u=${encodeURIComponent(url)}`).then(async (r) => onFetch(id, r.status, url, await r.text()), () => onFetch(id, 0, url, '')); },
   setSource() {}, startEngine() {}, stopEngine() {}, downloadModel() {}, removeModel() {}, useModel() {}, checkEngine() {}, updateEngine() {}, selectEngine() {}, restartApp() { location.reload(); }, setFree() {}, setRelease() {}, useVoice() {}, chooseVoice() {}, renameVoice() {}, removeVoice() {}, downloadVoice() {}, removeVoicePack() {}, downloadEar() {}, removeEar() {}, useEar() {}, makeLine: (l) => (l === 'ja' ? '今日はいい天気ですね。あとで少し、お散歩に行きませんか？' : '今天天气真好，我们出去走走吧。晚上想吃什么呀？'), makePick() {}, makePlay() {}, makeUse() {}, makeText() {}, makeStart() {}, makeStop() {}, makeCancel() {},
   abort(id) { if (this.ctl) this.ctl.abort(); },
   async chat(id, body) {
@@ -373,7 +374,7 @@ function fillBot(bubble, m) {
   for (const w of m.web || []) {
     const now = m.pending && !w.done;
     bubble.append(h('div', { class: 'tool web-step' + (w.error ? ' bad' : '') }, h('span', { class: 'st' }, icon(now ? 'loader' : 'globe', { cls: now ? 'spinning' : '' })),
-      h('span', {}, now ? T('正在查：{0}', w.q || '…') : w.error ? T('没查到：{0}（{1}）', w.q || '', w.error) : T('查了：{0}', w.q))));
+      h('span', {}, now ? T(w.page ? '正在读：{0}' : '正在查：{0}', w.q || '…') : w.error ? T(w.page ? '没读到：{0}（{1}）' : '没查到：{0}（{1}）', w.q || '', w.error) : T(w.page ? '读了：{0}' : '查了：{0}', w.q))));
   }
   if (m.error) bubble.append(h('div', { class: 'note bad' }, Tn(m.error)));
   const body = h('div', { class: 'md', html: m.text ? md(m.text) : '' });
@@ -692,6 +693,7 @@ async function send(said) {
   images = []; quote = null; grow();
   if (gen) { waiting.push({ chatId: c.id, um }); renderComposer(); renderChat(true); return; } // 上一个回答还没完：排队
   c.messages.push(um); renderComposer();
+  if (!cfg.web && N.fetch && urlsIn(text).length) toast(T('想让 AI 读网址里的内容，请先点亮输入框旁边的地球（联网）'));
   await save(c);
   renderChat(true);
   generate(c);
@@ -727,11 +729,14 @@ function stopGen() { if (gen) gen.ctl.abort(); }
 const est = (m) => [...(m.text || '') + (m.quote || '')].reduce((n, ch) => n + (ch.charCodeAt(0) > 0x2e80 ? 0.7 : 0.3), 0) + (m.images ? m.images.length * 1000 : 0) + 8;
 
 // extra 附加的系统提示词；tail 接在最后一句话后面的要求（只发给模型，不显示也不保存）
-function buildMessages(c, extra, tail, reserve = 0) {
+function buildMessages(c, extra, tail, reserve = 0, ja = false) {
   const room = 16384 /* 引擎默认的上下文长度 */ - cfg.maxTokens - 300 - reserve;
   const hist = c.messages.filter((m) => !m.error && (m.role === 'user' || m.text));
+  // 最近一次读过的网页跟着当时那句话走，接着追问时模型还看得到
+  const pi = c.messages.findLastIndex((m) => m.pages), pages = pi > 0 ? c.messages[pi].pages : null, asked = pages && c.messages[pi - 1];
+  const extraEst = pages ? est({ text: pages.map((p) => p.text).join(''), images: pages.flatMap((p) => p.images || []) }) + 200 : 0;
   let used = 0, from = hist.length;
-  for (let k = hist.length - 1; k >= 0; k--) { used += est(hist[k]); if (used > room && k < hist.length - 1) break; from = k; }
+  for (let k = hist.length - 1; k >= 0; k--) { used += est(hist[k]) + (hist[k] === asked ? extraEst : 0); if (used > room && k < hist.length - 1) break; from = k; }
   const lastImgUser = (() => { let n = 0; for (let k = hist.length - 1; k >= 0; k--) if (hist[k].images) { n++; if (n > 2) return k; } return -1; })();
   const msgs = [];
   const r = roleOf(c);
@@ -739,10 +744,15 @@ function buildMessages(c, extra, tail, reserve = 0) {
   if (sys) msgs.push({ role: 'system', content: sys });
   hist.slice(from).forEach((m, k) => {
     if (m.role === 'assistant') { msgs.push({ role: 'assistant', content: m.text }); return; }
-    const t = (m.quote ? `> ${m.quote.replace(/\n/g, '\n> ')}\n\n` : '') + (m.text || (m.images ? T('请看图。') : '')) + (tail && from + k === hist.length - 1 ? '\n\n' + tail : '');
+    let t = (m.quote ? `> ${m.quote.replace(/\n/g, '\n> ')}\n\n` : '') + (m.text || (m.images ? T('请看图。') : '')) + (tail && from + k === hist.length - 1 ? '\n\n' + tail : '');
     // 只带最近两条消息里的图：图多了占上下文也更慢
-    if (m.images && from + k > lastImgUser && engine.vision)
-      msgs.push({ role: 'user', content: [...m.images.map((url) => ({ type: 'image_url', image_url: { url } })), { type: 'text', text: t }] });
+    const shots = m.images && from + k > lastImgUser && engine.vision ? [...m.images] : [];
+    if (m === asked) {
+      t = pagesText(pages, t, ja, engine.vision);
+      if (engine.vision) shots.unshift(...pages.flatMap((p) => (p.images || []).map((x) => x.src)));
+    }
+    if (shots.length)
+      msgs.push({ role: 'user', content: [...shots.map((url) => ({ type: 'image_url', image_url: { url } })), { type: 'text', text: t }] });
     else msgs.push({ role: 'user', content: t });
   });
   return { msgs, dropped: from };
@@ -802,9 +812,26 @@ async function generate(c, opt = {}) {
     if (!engine.vision && ((c.messages.at(-2) || {}).images || []).length) throw new Error(NO_VISION + '，再重新生成');
     const web = !!cfg.web && !!N.fetch;
     const ja = opt.call ? cfg.voiceLang === 'ja' : uiLang === 'ja';
-    // 查到的资料也占上下文：给它留出地方
-    const { msgs } = buildMessages(c, [opt.system, web && webPrompt(ja)].filter(Boolean).join('\n\n'), opt.tail, web ? WEB_BUDGET.chat + 400 : 0);
-    let left = WEB_BUDGET[opt.call ? 'call' : 'chat'], steps = 0;
+    // 话里有网址就先打开读好；说“继续读”就接着上次没读完的
+    let tail = opt.tail;
+    if (!opt.call) {
+      const run = []; for (let k = c.messages.length - 2; k >= 0 && c.messages[k].role === 'user'; k--) run.unshift(c.messages[k]);
+      const urls = [...new Set(run.flatMap((x) => urlsIn(x.text)))];
+      const before = c.messages.slice(0, -1).findLast((x) => x.pages);
+      const again = !urls.length && before && goOn((run.at(-1) || {}).text || '') && before.pages.find((p) => readTo(p) < p.total || (engine.vision && p.seen < p.last));
+      if (web && run.length && (urls.length || again)) {
+        const mine = run.reduce((n, x) => n + est(x), 0);
+        await openGiven(m, urls, again, { signal: ctl.signal, onChange: soon,
+          tokens: Math.max(1500, Math.min(7000, 16384 - cfg.maxTokens - 300 - 2700 - mine)),
+          pics: engine.vision && N.fetchImage ? Math.max(0, PICS - run.reduce((n, x) => n + (x.images || []).length, 0)) : 0 });
+      } else if (!web && urls.length) tail = [tail, ja ? '（アプリはこの URL を開いていません。内容は推測しないでください。）' : '（App 没有打开这个网址，不要猜里面的内容。）'].filter(Boolean).join('\n');
+    }
+    // 查到的资料也占上下文：给它留出地方。带着网页正文时少留一些
+    const budget = opt.call ? WEB_BUDGET.call : c.messages.some((x) => x.pages) ? 1500 : WEB_BUDGET.chat;
+    const { msgs } = buildMessages(c, [opt.system, web && webPrompt(ja)].filter(Boolean).join('\n\n'), tail, web ? Math.max(budget, opt.call ? WEB_BUDGET.chat : 0) + 400 : 0, ja);
+    // 带着网页正文时，剩多少地方就让模型接着读多少
+    let left = budget, steps = 0;
+    if (!opt.call && budget < WEB_BUDGET.chat) left = Math.max(1000, Math.min(WEB_BUDGET.chat, 16384 - cfg.maxTokens - 900 - msgs.reduce((n, x) => n + (typeof x.content === 'string' ? est({ text: x.content }) : x.content.reduce((k, y) => k + (y.text ? est({ text: y.text }) : 1000), 0)), 0)));
     const allow = web ? knownUrls(c) : null;
     const think = !!c.think && !opt.call; // 通话时不开思考，免得等太久
     const body = {
@@ -846,7 +873,7 @@ async function generate(c, opt = {}) {
         else {
           steps++; const step = { q: '' }; (m.web ||= []).push(step); soon();
           let args = {}; try { args = JSON.parse(t.args || '{}'); } catch { /* 当作没有参数 */ }
-          out = await runTool(t.name, args, step, { signal: ctl.signal, short: !!opt.call, allow, ask: c.messages.at(-2)?.text || '', onChange: soon });
+          out = await runTool(t.name, args, step, { signal: ctl.signal, short: !!opt.call, allow, left, pages: m.pages, onChange: soon });
           const [cut, n] = clip(out, left); out = cut; left -= n;
           step.done = true; soon();
         }
@@ -856,6 +883,7 @@ async function generate(c, opt = {}) {
     }
     if (m.loop && !opt.call) m.text += '\n\n' + T(m.text ? '（一直在重复，自动停了。可以重新生成，或在设置里打开“减少重复”。）' : '（思考一直在原地打转，自动停了。可以关掉思考再问，或把问题拆小一点。）');
     else if (m.cut && !opt.call) m.text += '\n\n' + T('（达到最长回答长度，停了。可以在设置里调大。）');
+    const gap = m.text && pagesNote(m, engine.vision); if (gap) m.text += '\n\n' + T('（{0}。）', gap);
   } catch (e) {
     if (e.name === 'AbortError') {
       if (opt.call && !m.text) c.messages.pop(); // 通话里还没开口就被打断：不留空回答

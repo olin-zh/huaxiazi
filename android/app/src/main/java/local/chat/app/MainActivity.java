@@ -391,7 +391,13 @@ public class MainActivity extends Activity {
         /** 联网查资料：取一个网页，结果从 onFetch 回来 */
         @JavascriptInterface
         public void fetch(int id, String url, String lang) {
-            Web.get(MainActivity.this, url, lang, (status, at, body) -> js("window.onFetch&&onFetch(" + id + "," + status + "," + JSONObject.quote(at) + "," + JSONObject.quote(body) + ")"));
+            Web.get(MainActivity.this, url, lang, false, (status, at, body) -> js("window.onFetch&&onFetch(" + id + "," + status + "," + JSONObject.quote(at) + "," + JSONObject.quote(body) + ")"));
+        }
+
+        /** 取网页里的一张图，结果也从 onFetch 回来 */
+        @JavascriptInterface
+        public void fetchImage(int id, String url) {
+            Web.get(MainActivity.this, url, "", true, (status, at, body) -> js("window.onFetch&&onFetch(" + id + "," + status + "," + JSONObject.quote(at) + "," + JSONObject.quote(body) + ")"));
         }
 
         /** 改接口端口（和 MobiInfer 里填的一致） */
